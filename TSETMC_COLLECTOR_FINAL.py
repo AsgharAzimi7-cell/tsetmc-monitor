@@ -116,6 +116,7 @@ import json
 import math
 import os
 import random
+import re
 import sqlite3
 import time
 import threading
@@ -1412,29 +1413,40 @@ def _decorate_alert_line(line):
     return marker + " " + formatted
 
 
+def _alert_icon(title):
+    """Leading icon only when the title does not already start with an emoji."""
+    first = str(title).lstrip()[:1]
+    return "" if (first and not first.isalnum()) else "📢 "
+
+
 def format_market_alert(title, symbol, captured_at, sections, minutes=None):
-    """Decorated intraday alert; returned HTML must use Telegram HTML parse mode."""
+    """Decorated intraday alert; returned HTML must use Telegram HTML parse mode.
+
+    Channel layout: headline + symbol hashtag + time -> key facts (always visible)
+    -> details inside a collapsible quote -> brand footer.  Every source number is kept."""
     clock = alert_ltr(str(captured_at).split(".")[0])
     if minutes is not None:
         if minutes < 1:
             clock += " · " + alert_ltr(f"{minutes*60:.0f}") + " ثانیه"
         else:
             clock += " · " + alert_ltr(f"{minutes:.1f}") + " دقیقه"
-    heading = f"<b>{html.escape(title)} — {html.escape(symbol_tag(symbol))}</b>\n🕒 {clock}"
+    heading = (f"{_alert_icon(title)}<b>{html.escape(title)}</b>\n"
+               f"🏷 <b>{html.escape(symbol_tag(symbol))}</b>  ·  🕒 {clock}")
     usable = [str(section).strip() for section in sections if section and str(section).strip()]
     if not usable:
         return heading
     # The detailed report may contain seven subparagraphs; a queue alert has just one.
-    # Preserve all values, but don't drown the reader in seven separate dividers.
     first_group = usable[:2] if len(usable) > 2 else usable
     second_group = usable[2:] if len(usable) > 2 else []
     def group_text(items):
         return "\n\n".join("\n".join(_decorate_alert_line(line)
                             for line in block.splitlines() if line.strip()) for block in items)
-    blocks = [heading, "━━━━━━━━━━━━━━\n📊 <b>اطلاعات مهم تابلو</b>\n\n" + group_text(first_group)]
+    blocks = [heading, "📊 <b>اطلاعات مهم تابلو</b>\n" + group_text(first_group)]
     if second_group:
-        blocks.append("━━━━━━━━━━━━━━\n🔍 <b>جزئیات و جریان معاملات</b>\n\n" + group_text(second_group))
-    blocks.append("━━━━━━━━━━━━━━\n📡 <b>نبض تابلو | هشدار بورس</b>\n@NabzTablo")
+        # Collapsed by default in the channel feed: short message, details one tap away.
+        blocks.append("<blockquote expandable>🔍 <b>جزئیات و جریان معاملات</b>\n\n"
+                      + group_text(second_group) + "</blockquote>")
+    blocks.append("┈┈┈┈┈┈┈┈┈┈┈┈┈┈\n📡 <b>نبض تابلو | هشدار بورس</b>\n@NabzTablo")
     return "\n\n".join(blocks)
 
 
@@ -1754,7 +1766,13 @@ class MarketAlert(str):
 
 
 def market_targets():
-    return list(dict.fromkeys(str(t).strip() for t in (TELEGRAM_CHANNEL_ID, TELEGRAM_CHAT_ID) if str(t or "").strip()))
+    """Important market alerts go to the CHANNEL only.  The private chat keeps the Excel file,
+    /status and error notices; it receives market alerts only when no channel is configured."""
+    channel = str(TELEGRAM_CHANNEL_ID or "").strip()
+    if channel:
+        return [channel]
+    private = str(TELEGRAM_CHAT_ID or "").strip()
+    return [private] if private else []
 
 
 def coverage_reports(conn, symbol, day, include_pending=False):
@@ -4384,25 +4402,69 @@ def telegram_session():
     return s
 
 
-def telegram_send_message(text, chat_id=None, parse_mode=None):
+def _telegram_fit(text, limit=4000):
+    """Telegram refuses messages above 4096 characters; cut at a line boundary instead of failing forever."""
+    text = str(text)
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    if "\n" in cut:
+        cut = cut[:cut.rfind("\n")]
+    return cut + "\n…"
+
+
+def telegram_send_message(text, chat_id=None, parse_mode=None, silent=False, buttons=None):
+    """Send one message.  Same True/False result as before, plus: no link preview, one retry after a
+    429 (flood wait), and automatic fallbacks if Telegram rejects the HTML (collapsible quote ->
+    plain quote -> plain text) so one formatting problem can never block the alert queue."""
     target = str(chat_id or TELEGRAM_CHAT_ID).strip()
     if not TELEGRAM_BOT_TOKEN or not target:
         return False
-    try:
-        s = telegram_session()
-        payload = {"chat_id": target, "text": text}
-        if parse_mode:
-            payload["parse_mode"] = parse_mode
-        r = s.post(
-            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-            data=payload,
-            timeout=30,
-        )
-        r.raise_for_status()
-        return r.json().get("ok") is True
-    except Exception as e:
-        print(f"Telegram message failed for {target}:", e)
+    body = _telegram_fit(text)
+    variants = [body]
+    if parse_mode == "HTML":
+        if "<blockquote expandable>" in body:
+            variants.append(body.replace("<blockquote expandable>", "<blockquote>"))
+        variants.append(None)                       # last resort: plain text without tags
+    s = telegram_session()
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    for index, variant in enumerate(variants):
+        mode = parse_mode
+        if variant is None:
+            variant, mode = html.unescape(re.sub(r"<[^>]+>", "", body)), None
+        payload = {"chat_id": target, "text": variant,
+                   "link_preview_options": json.dumps({"is_disabled": True})}
+        if mode:
+            payload["parse_mode"] = mode
+        if silent:
+            payload["disable_notification"] = "true"
+        if buttons:
+            payload["reply_markup"] = json.dumps({"inline_keyboard": buttons})
+        response = None
+        for attempt in range(2):
+            try:
+                response = s.post(url, data=payload, timeout=30)
+            except Exception as e:
+                print(f"Telegram message failed for {target}:", e)
+                return False
+            if response.status_code == 429 and attempt == 0:
+                try:
+                    wait = int(response.json().get("parameters", {}).get("retry_after", 3))
+                except Exception:
+                    wait = 3
+                time.sleep(min(max(wait, 1), 10))
+                continue
+            break
+        try:
+            if response.status_code == 200 and response.json().get("ok") is True:
+                return True
+        except Exception:
+            pass
+        if response.status_code == 400 and index < len(variants) - 1:
+            continue                                  # formatting problem: try the simpler variant
+        print(f"Telegram message failed for {target}: HTTP {response.status_code}")
         return False
+    return False
 
 
 def telegram_send_document(path, caption="", chat_id=None):
@@ -4426,14 +4488,9 @@ def telegram_send_document(path, caption="", chat_id=None):
 
 
 def telegram_broadcast_message(text, parse_mode=None):
-    """Send intraday market alerts to the private chat and configured channel."""
-    targets = []
-    for target in (TELEGRAM_CHAT_ID, TELEGRAM_CHANNEL_ID):
-        target = str(target or "").strip()
-        if target and target not in targets:
-            targets.append(target)
+    """Send intraday market alerts to the channel (private chat only if no channel is configured)."""
     ok = False
-    for target in targets:
+    for target in market_targets():
         ok = telegram_send_message(text, chat_id=target, parse_mode=parse_mode) or ok
     return ok
 
