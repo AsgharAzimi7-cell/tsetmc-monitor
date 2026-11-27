@@ -121,7 +121,7 @@ import sqlite3
 import time
 import threading
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import requests
@@ -139,10 +139,12 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 TELEGRAM_CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
 COLLECTOR_MODE = os.getenv("COLLECTOR_MODE", "0") == "1"
+# Optional for persistent servers only; leave disabled for scheduled GitHub/short-lived jobs.
+COLLECTOR_CONTINUOUS = os.getenv("COLLECTOR_CONTINUOUS", "0") == "1"
 SNAPSHOT_SECONDS = max(15, int(os.getenv("SNAPSHOT_SECONDS", "30")))
 HEAVY_REFRESH_SECONDS = max(60, int(os.getenv("HEAVY_REFRESH_SECONDS", "300")))
 EXPORT_HISTORY_SHEETS = os.getenv("TSETMC_EXPORT_HISTORY", "0") == "1"
-COLLECTOR_VERSION = "2026-11-18.1-confirmed-bearish-flow"
+COLLECTOR_VERSION = "2026-11-27.1-reliability-fixes"
 PHASE_MIN_VOLUME_FRACTION = 0.01
 PHASE_MIN_VALUE_TOMAN = 50_000_000
 
@@ -337,9 +339,21 @@ HEADERS = {
     "Referer": "https://www.tsetmc.com/",
 }
 
-session = requests.Session()
-session.headers.update(HEADERS)
-_proxy_index = 0
+# Each worker owns its own requests.Session and proxy selection. Rotating a Heavy
+# proxy cannot alter an in-flight Fast request, or vice versa.
+_http_local = threading.local()
+
+def tsetmc_session():
+    current = getattr(_http_local, "session", None)
+    if current is None:
+        current = requests.Session()
+        current.headers.update(HEADERS)
+        _http_local.session = current
+        _http_local.proxy_index = 0
+        if TSETMC_PROXIES:
+            first = TSETMC_PROXIES[0]
+            current.proxies.update({"http": first, "https": first})
+    return current
 
 def _proxy_label(proxy):
     if not proxy:
@@ -348,25 +362,30 @@ def _proxy_label(proxy):
     return proxy.rsplit("@", 1)[-1]
 
 def activate_proxy(index=0):
-    global _proxy_index
+    http = tsetmc_session()
+    http.proxies.clear()
     if not TSETMC_PROXIES:
-        session.proxies.clear()
         return None
-    _proxy_index = index % len(TSETMC_PROXIES)
-    proxy = TSETMC_PROXIES[_proxy_index]
-    session.proxies.clear()
-    session.proxies.update({"http": proxy, "https": proxy})
+    _http_local.proxy_index = index % len(TSETMC_PROXIES)
+    proxy = TSETMC_PROXIES[_http_local.proxy_index]
+    http.proxies.update({"http": proxy, "https": proxy})
     return proxy
 
 def rotate_proxy():
     if len(TSETMC_PROXIES) <= 1:
         return TSETMC_PROXIES[0] if TSETMC_PROXIES else None
-    return activate_proxy(_proxy_index + 1)
+    return activate_proxy(getattr(_http_local, "proxy_index", 0) + 1)
 
 # Only TSETMC traffic goes through an Iran proxy. Telegram bypasses it.
-activate_proxy(0)
+_api_status_local = threading.local()
 
-API_STATUS = []
+def api_status_list():
+    if not hasattr(_api_status_local, "items"):
+        _api_status_local.items = []
+    return _api_status_local.items
+
+def reset_api_status():
+    _api_status_local.items = []
 
 
 def blocked_response(text):
@@ -390,7 +409,7 @@ def api_get(path, symbol="", endpoint="", allow_fail=True):
 
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            r = session.get(url, timeout=REQUEST_TIMEOUT)
+            r = tsetmc_session().get(url, timeout=REQUEST_TIMEOUT)
             if r.status_code in (429, 500, 502, 503, 504):
                 raise RuntimeError(f"HTTP {r.status_code}")
             r.raise_for_status()
@@ -400,7 +419,7 @@ def api_get(path, symbol="", endpoint="", allow_fail=True):
 
             data = r.json()
 
-            API_STATUS.append({
+            api_status_list().append({
                 "Symbol": symbol,
                 "Endpoint": endpoint or path,
                 "Status": "OK",
@@ -416,13 +435,13 @@ def api_get(path, symbol="", endpoint="", allow_fail=True):
         except Exception as e:
             last_error = e
             if attempt < MAX_RETRIES:
-                old_proxy = TSETMC_PROXIES[_proxy_index] if TSETMC_PROXIES else None
+                old_proxy = TSETMC_PROXIES[getattr(_http_local, "proxy_index", 0)] if TSETMC_PROXIES else None
                 new_proxy = rotate_proxy()
                 if new_proxy and new_proxy != old_proxy:
                     print(f"  Proxy retry: {_proxy_label(old_proxy)} -> {_proxy_label(new_proxy)}")
                 time.sleep(0.5 * attempt + random.random() * 0.3)
 
-    API_STATUS.append({
+    api_status_list().append({
         "Symbol": symbol,
         "Endpoint": endpoint or path,
         "Status": "FAILED",
@@ -991,6 +1010,44 @@ def store_share_changes(conn, inscode, changes):
     conn.commit()
 
 
+def extract_static_threshold(payload, day):
+    """Validated session price limits from TSETMC's nested/static endpoint shapes.
+
+    GetInstrumentInfo: {"instrumentInfo": {"staticThreshold": {...}}}
+    GetStaticThreshold: {"staticThreshold": [{...}, ...]}
+    A record explicitly dated for a different trading day is never used.
+    """
+    if not isinstance(payload, (dict, list)):
+        return None
+    if isinstance(payload, dict) and isinstance(payload.get("instrumentInfo"), dict):
+        payload = payload["instrumentInfo"]
+    if isinstance(payload, dict) and "staticThreshold" in payload:
+        records = payload["staticThreshold"]
+    else:
+        records = payload
+    if isinstance(records, dict):
+        records = [records]
+    if not isinstance(records, list):
+        return None
+    valid = []
+    for row in records:
+        if not isinstance(row, dict):
+            continue
+        row_day = to_int(row.get("dEven"), 0)
+        if row_day not in (0, day):
+            continue
+        low = to_float(row.get("psGelStaMin", row.get("PSGelStaMin")), 0)
+        high = to_float(row.get("psGelStaMax", row.get("PSGelStaMax")), 0)
+        if not (math.isfinite(low) and math.isfinite(high) and 0 < low <= high):
+            continue
+        # Prefer explicitly dated entries, then the latest time within the session.
+        valid.append((int(row_day == day), to_int(row.get("hEven"), 0), low, high))
+    if not valid:
+        return None
+    _, _, low, high = max(valid, key=lambda x: (x[0], x[1]))
+    return low, high
+
+
 def refresh_share_context(conn, symbol, inscode, current):
     """Check each session and the first traded packet; recheck on Heavy refreshes.
 
@@ -1000,13 +1057,30 @@ def refresh_share_context(conn, symbol, inscode, current):
     day = int(tehran_now().strftime("%Y%m%d"))
     phase = "traded" if current_has_trades(current) else "before_trade"
     key = f"share_check:{inscode}:{day}:{phase}"
-    if cache_get(conn, key, 15) is not None:
+    limit_key = f"allowed_prices:{inscode}:{day}"
+    if cache_get(conn, key, 15) is not None and cache_get(conn, limit_key, 15) is not None:
         return
     if cache_get(conn, f"share_retry:{inscode}", 1) is not None:
         return
     cache_set(conn, f"share_retry:{inscode}", True)
     payload = api_get(f"Instrument/GetInstrumentInfo/{inscode}", symbol, "InstrumentShares")
     info = unwrap_dict(payload, ("instrumentInfo",))
+    bounds = extract_static_threshold(info, day)
+    limits_payload = None
+    if bounds is None:
+        # The date-specific endpoint is a fallback when InstrumentInfo omits
+        # staticThreshold or returns a malformed/stale record.
+        limits_payload = api_get(
+            f"MarketData/GetStaticThreshold/{inscode}/{day}",
+            symbol, "StaticThreshold",
+        )
+        bounds = extract_static_threshold(limits_payload, day)
+    if bounds is not None:
+        cache_set(conn, limit_key, {"low": bounds[0], "high": bounds[1]})
+    elif payload is not None or limits_payload is not None:
+        # Unknown is NOT an inferred limit. Suppress queue-state alerts until a
+        # subsequent refresh can verify the actual trading-day limits.
+        cache_set(conn, limit_key, {"unavailable": True})
     shares = to_float(info.get("zTitad"), 0)
     previous = conn.execute("SELECT shares FROM instrument_shares WHERE inscode=? ORDER BY date DESC LIMIT 1",
                             (str(inscode),)).fetchone()
@@ -1030,6 +1104,17 @@ def refresh_share_context(conn, symbol, inscode, current):
         conn.commit()
         if events_ok:
             cache_set(conn, key, True)
+
+
+def allowed_price_bounds(conn, inscode, day):
+    """Return verified allowed low/high for this symbol and local session only."""
+    if not inscode or not day:
+        return None
+    limits = cache_get(conn, f"allowed_prices:{inscode}:{day}", 15)
+    if not isinstance(limits, dict):
+        return None
+    low, high = to_float(limits.get("low"), 0), to_float(limits.get("high"), 0)
+    return (low, high) if low > 0 and high >= low else None
 
 
 def share_count_on_date(conn, inscode, day):
@@ -1557,18 +1642,25 @@ def format_book_alert(title, symbol, captured_at, yesterday, label="صف",
     return format_market_alert(title, symbol, captured_at, ["\n".join(lines)])
 
 
-def book_state(book):
+def book_state(book, allowed_bounds=None):
     rows = [r for r in (book or []) if isinstance(r, dict)]
-    total_buy = sum(max(0.0, to_float(r.get("qTitMeDem"), r.get("buy_volume", 0))) for r in rows)
-    total_sell = sum(max(0.0, to_float(r.get("qTitMeOf"), r.get("sell_volume", 0))) for r in rows)
-    best_buy = max([to_float(r.get("pMeDem"), r.get("buy_price", 0)) for r in rows] + [0.0])
-    sell_prices = [to_float(r.get("pMeOf"), r.get("sell_price", 0)) for r in rows]
+    total_buy = sum(max(0.0, to_float(r.get("qTitMeDem", r.get("buy_volume", 0))) ) for r in rows)
+    total_sell = sum(max(0.0, to_float(r.get("qTitMeOf", r.get("sell_volume", 0))) ) for r in rows)
+    best_buy = max([to_float(r.get("pMeDem", r.get("buy_price", 0))) for r in rows] + [0.0])
+    sell_prices = [to_float(r.get("pMeOf", r.get("sell_price", 0))) for r in rows]
     sell_prices = [p for p in sell_prices if p > 0]
     best_sell = min(sell_prices) if sell_prices else 0.0
-    if total_buy > 0 and total_sell <= 0:
-        return "buy_queue", total_buy, best_buy
-    if total_sell > 0 and total_buy <= 0:
-        return "sell_queue", total_sell, best_sell
+    # priceMin/priceMax from ClosingPriceInfo are *traded* bounds, not allowed limits.
+    if allowed_bounds:
+        allowed_low, allowed_high = allowed_bounds
+        if total_buy > 0 and total_sell <= 0 and abs(best_buy - allowed_high) < 0.5:
+            queue_volume = sum(max(0.0, to_float(r.get("qTitMeDem", r.get("buy_volume", 0))))
+                               for r in rows if abs(to_float(r.get("pMeDem", r.get("buy_price", 0))) - allowed_high) < 0.5)
+            return "buy_queue", queue_volume, best_buy
+        if total_sell > 0 and total_buy <= 0 and abs(best_sell - allowed_low) < 0.5:
+            queue_volume = sum(max(0.0, to_float(r.get("qTitMeOf", r.get("sell_volume", 0))))
+                               for r in rows if abs(to_float(r.get("pMeOf", r.get("sell_price", 0))) - allowed_low) < 0.5)
+            return "sell_queue", queue_volume, best_sell
     return "normal", max(total_buy, total_sell), 0.0
 
 
@@ -2074,6 +2166,7 @@ def deliver_market_alert(conn, message):
     for target in market_targets():
         if conn.execute("SELECT 1 FROM market_alert_receipts WHERE target=? AND report_id=?",
                         (target, message.report_id)).fetchone():
+            sent = True
             continue
         conn.execute("INSERT OR IGNORE INTO market_alert_outbox VALUES(?,?,?,?,?,?,?)",
                      (target, message.report_id, r["symbol"], r["date"], str(message),
@@ -2090,14 +2183,19 @@ def retry_market_outbox(conn):
     targets = market_targets()
     if not targets:
         return
-    rows = conn.execute("""SELECT * FROM market_alert_outbox WHERE date=?
-        ORDER BY (target=?) DESC,created,rowid LIMIT 20""", (day, targets[0])).fetchall()
+    cutoff = int((tehran_now() - timedelta(days=7)).strftime("%Y%m%d"))
+    rows = conn.execute("""SELECT * FROM market_alert_outbox WHERE date>=?
+        ORDER BY (date=?) DESC,(target=?) DESC,created,rowid LIMIT 100""",
+        (cutoff, day, targets[0])).fetchall()
     for row in rows:
         if row["target"] not in targets:
             continue
+        report = json.loads(row["payload"])
+        if row["date"] != day and report.get("kind") != "eod":
+            continue  # Never send stale intraday book/flow signals tomorrow.
         if not telegram_send_message(row["text"], chat_id=row["target"], parse_mode="HTML"):
             break
-        acknowledge_market_alert(conn, MarketAlert(row["text"], json.loads(row["payload"])), row["target"])
+        acknowledge_market_alert(conn, MarketAlert(row["text"], report), row["target"])
 
 
 def _visible_order_volume(book, side, price):
@@ -2450,8 +2548,9 @@ def detect_fast_alerts(conn, live, captured_at):
             alerts.append(preopen_message)
         return alerts
     if prev_book_for_state and cur_book_for_state:
-        prev_state, prev_depth, prev_q_price = book_state(prev_book_for_state)
-        cur_state, cur_depth, cur_q_price = book_state(cur_book_for_state)
+        bounds = allowed_price_bounds(conn, live.get("inscode"), date_value)
+        prev_state, prev_depth, prev_q_price = book_state(prev_book_for_state, bounds)
+        cur_state, cur_depth, cur_q_price = book_state(cur_book_for_state, bounds)
         queue_threshold = alert_threshold_shares(conn, symbol, QUEUE_MIN_DAILY_VOLUME_FRACTION)
 
         if cur_state != prev_state:
@@ -2484,7 +2583,7 @@ def detect_fast_alerts(conn, live, captured_at):
         # 3-5 minute reference so both heavier and lighter queues are reported.
         q_ref_book = queue_reference_snapshot(conn, symbol, date_value, book_at)
         if q_ref_book:
-            ref_state, ref_depth, ref_q_price = book_state(q_ref_book)
+            ref_state, ref_depth, ref_q_price = book_state(q_ref_book, bounds)
             if cur_state == ref_state and cur_state in ("buy_queue", "sell_queue") and ref_depth > 0:
                 q_delta = cur_depth - ref_depth
                 q_change_pct = (q_delta / ref_depth) * 100.0
@@ -2859,7 +2958,7 @@ def backfill_missing_symbol_histories(conn, required_sessions=200):
             print(f"  HISTORY {level}: {symbol}: {before} -> {count} trading days; "
                   f"latest={result['newest']}; accepted={accepted}")
             if count < 20:
-                API_STATUS.append({
+                api_status_list().append({
                     "Symbol": symbol, "Endpoint": "HISTORY_COVERAGE",
                     "Status": "INCOMPLETE", "HTTP": "", "Attempts": "",
                     "Seconds": "", "Error": f"Only {count} valid sessions (<20)",
@@ -2867,7 +2966,7 @@ def backfill_missing_symbol_histories(conn, required_sessions=200):
         except Exception as exc:
             # Preserve the seven working symbols if the new symbol or endpoint fails.
             print(f"  HISTORY BACKFILL FAILED for {symbol}: {exc}")
-            API_STATUS.append({
+            api_status_list().append({
                 "Symbol": symbol, "Endpoint": "HISTORY_BACKFILL",
                 "Status": "FAILED", "HTTP": "", "Attempts": "",
                 "Seconds": "", "Error": str(exc),
@@ -3259,7 +3358,7 @@ def get_intraday_snapshots(conn, symbol, date_value):
     return [dict(r) for r in rows]
 
 
-def trades_to_snapshots(trades, current):
+def trades_to_snapshots(trades, current, market_date=None):
     """Convert TSETMC trade rows to cumulative time snapshots.
 
     TSETMC Trade/GetTradeHistory rows use fields such as:
@@ -3282,6 +3381,9 @@ def trades_to_snapshots(trades, current):
 
     for r in trades:
         if not isinstance(r, dict):
+            continue
+        row_date = to_int(r.get("dEven", r.get("date")), 0)
+        if row_date and market_date and row_date != market_date:
             continue
 
         h = to_int(r.get("hEven", r.get("heven", r.get("time"))), 0)
@@ -3362,10 +3464,15 @@ def fetch_intraday_trade_path(inscode, market_date, symbol, current):
         ),
     ]
 
-    for path, endpoint, keys in sources:
+    today = int(tehran_now().strftime("%Y%m%d"))
+    for index, (path, endpoint, keys) in enumerate(sources):
+        # The fallback paths do not include a date; never mix another session's
+        # transactions into a closed/historical trading day.
+        if index and (market_date != today or to_int(current.get("dEven"), 0) != today):
+            continue
         p = api_get(path, symbol, endpoint)
         rows = unwrap_list(p, keys)
-        snaps = trades_to_snapshots(rows, current)
+        snaps = trades_to_snapshots(rows, current, market_date=market_date)
         if snaps:
             return snaps, endpoint, len(rows)
 
@@ -3490,6 +3597,8 @@ def aggregate_cached_intraday(
         status = "NO_TRADES_YET"
     elif coverage is None:
         status = "UNKNOWN"
+    elif coverage > 100.5:
+        status = "INVALID_OVERCOUNT"
     elif coverage < 90:
         status = "PARTIAL"
     elif max_gap > 15:
@@ -3639,6 +3748,10 @@ def collect_live_symbol(conn, symbol):
 
         pv_quality["Source"] = intraday_source
         pv_quality["RawTradeRows"] = raw_trade_rows
+        if pv_quality.get("Status") == "INVALID_OVERCOUNT":
+            print(f"  Invalid intraday volume for {symbol}: "
+                  f"{pv_quality.get('CoveragePct'):.1f}% of official; bars omitted.")
+            pv_rows = []  # Do not publish inconsistent five-minute traded volumes.
         pv_quality["PricePathUsable"] = "YES" if pv_rows else "NO"
 
         for rr in pv_rows:
@@ -4379,7 +4492,7 @@ def build_output(conn, live_data, output_path, market_indices=None, index_histor
     write_sheet(wb, "CODAL", all_codal, rtl=True)
     write_sheet(wb, "MESSAGES", all_messages, rtl=True)
 
-    write_sheet(wb, "API_STATUS", API_STATUS)
+    write_sheet(wb, "API_STATUS", api_status_list())
 
     wb.save(output_path)
 
@@ -4745,7 +4858,9 @@ def eod_headline(conn, symbol, day, summary, rows, book, bp):
         return "سفارش خرید پرحجم در سقف", details
     has_offer = any(0 < to_float(row.get("pMeOf"), 0) <= high
                     and to_float(row.get("qTitMeOf"), 0) > 0 for row in book)
-    if yesterday > 0 and high >= 1.02 * yesterday and last <= 0.99 * high and has_offer:
+    bounds = allowed_price_bounds(conn, summary.get("InsCode"), day)
+    if (bounds and abs(high - bounds[1]) < 0.5 and yesterday > 0
+            and high >= 1.02 * yesterday and last <= 0.99 * high and has_offer):
         prior_queue = conn.execute("""SELECT 1 FROM best_limits_intraday WHERE symbol=? AND date=?
             AND captured_at>='09:00:00' GROUP BY captured_at
             HAVING MAX(sell_volume)=0 AND SUM(CASE WHEN buy_price=? THEN buy_volume ELSE 0 END)>=?
@@ -4917,8 +5032,14 @@ def deliver_end_of_day_reports(conn, live_data, report_path=None, report_complet
     if channel_id:
         try:
             messages = build_channel_eod_messages(conn, live_data, report_complete=report_complete)
-            outcomes = [telegram_send_message(part, chat_id=channel_id, parse_mode="HTML")
-                        for message in messages for part in split_telegram_text(message)]
+            day = int(tehran_now().strftime("%Y%m%d"))
+            outcomes = []
+            for index, message in enumerate(messages):
+                symbol = SYMBOLS[index-1] if 0 < index <= len(SYMBOLS) else "MARKET"
+                for part in split_telegram_text(message):
+                    durable = MarketAlert(part, {"symbol": symbol, "date": day,
+                                                 "flow": [], "kind": "eod"})
+                    outcomes.append(deliver_market_alert(conn, durable))
             result["channel_analysis"] = bool(outcomes) and all(outcomes)
         except Exception as exc:
             print("Channel end-of-day analysis failed:", exc)
@@ -5000,8 +5121,7 @@ def collect_fast_symbol(conn, symbol):
 
 def run_fast_snapshot(conn):
     """Collect only the fast-changing fields. Designed for ~30-second cadence."""
-    global API_STATUS
-    API_STATUS = []
+    reset_api_status()
     started = time.time()
     live_data = []
     retry_market_outbox(conn)
@@ -5014,13 +5134,18 @@ def run_fast_snapshot(conn):
 
             # Compare against the previous 30-second snapshot before persisting the current one.
             for alert_text in detect_fast_alerts(conn, live, captured_at):
+                if not isinstance(alert_text, MarketAlert):
+                    alert_text = MarketAlert(str(alert_text), {
+                        "symbol": symbol, "date": to_int(live["current"].get("dEven"), 0),
+                        "flow": [], "kind": "book",
+                    })
                 deliver_market_alert(conn, alert_text)
 
             save_client_intraday(conn, live, captured_at=captured_at)
             save_best_limits_intraday(conn, live)
         except Exception as e:
             print(f"FAST {symbol} failed: {e}")
-            API_STATUS.append({
+            api_status_list().append({
                 "Symbol": symbol,
                 "Endpoint": "FAST_SYMBOL_TOTAL",
                 "Status": "FAILED",
@@ -5035,8 +5160,7 @@ def run_fast_snapshot(conn):
 
 
 def run_once(conn, output_path=None):
-    global API_STATUS
-    API_STATUS = []
+    reset_api_status()
     start = time.time()
     now = tehran_now()
     stamp = now.strftime("%Y%m%d_%H%M%S")
@@ -5054,7 +5178,7 @@ def run_once(conn, output_path=None):
             save_best_limits_intraday(conn, live)
         except Exception as e:
             print(f"  FAILED: {e}")
-            API_STATUS.append({
+            api_status_list().append({
                 "Symbol": symbol, "Endpoint": "SYMBOL_TOTAL", "Status": "FAILED",
                 "HTTP": "", "Attempts": "", "Seconds": "", "Error": str(e),
             })
@@ -5067,7 +5191,7 @@ def run_once(conn, output_path=None):
         market_indices, index_history = collect_market_indices(conn)
     except Exception as e:
         print(f"  INDEX FAILED: {e}")
-        API_STATUS.append({
+        api_status_list().append({
             "Symbol": "MARKET", "Endpoint": "INDEX_TOTAL", "Status": "FAILED",
             "HTTP": "", "Attempts": "", "Seconds": "", "Error": str(e),
         })
@@ -5216,6 +5340,8 @@ def collector_main():
         deliver_end_of_day_reports(
             conn, final_live, report_path=final_path, report_complete=report_complete
         )
+        # One last delivery attempt before the process exits.
+        retry_market_outbox(conn)
 
         print("Collector finished for today.")
     finally:
@@ -5225,7 +5351,18 @@ def collector_main():
 
 def main():
     if COLLECTOR_MODE:
-        collector_main()
+        while True:
+            collector_main()
+            if not COLLECTOR_CONTINUOUS:
+                break
+            finished_on = tehran_now().date()
+            # Long-running personal server only: wait for the next Iranian
+            # Saturday-Wednesday session; external cron/GitHub must use default.
+            while True:
+                now = tehran_now()
+                if now.date() > finished_on and now.weekday() not in (3, 4):
+                    break
+                time.sleep(60)
         return
 
     # Backward-compatible one-shot mode for manual/Pydroid runs.
