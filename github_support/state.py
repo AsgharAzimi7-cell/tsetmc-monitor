@@ -15,7 +15,7 @@ import zipfile
 ROOT = Path(os.environ.get('NABZ_DATA_DIR', 'runtime')).resolve()
 DB = 'TSETMC_LOCAL_HISTORY.db'
 REPORT = re.compile(r'TSETMC_(FINAL|HEAVY|LIVE)_(\d{8})_(\d{4,6})\.xlsx')
-SLOTS = ((5,0),(9,35),(14,10))  # Tehran: 08:30, 13:05, 17:40
+SLOTS = ((4,0),(9,25),(14,0))  # Tehran: 07:30, 12:55, 17:30
 CLOSE = (18,30)  # Tehran: 22:00
 
 
@@ -24,6 +24,8 @@ def deadline(now):
     now = now.astimezone(dt.timezone.utc)
     starts = [dt.datetime.combine(now.date(), dt.time(h,m), dt.timezone.utc) for h,m in SLOTS]
     close = dt.datetime.combine(now.date(), dt.time(*CLOSE), dt.timezone.utc)
+    # Thursday/Friday and overnight remain closed.
+    if now.weekday() in (3,4): return None
     # Never extend a late or manual run into the overnight closed period.
     if not starts[0] <= now < close:
         return None
@@ -161,11 +163,31 @@ def seal():
         if p.stat().st_mtime>cutoff and REPORT.fullmatch(p.name) and valid_report(p): shutil.copy2(p,out/p.name)
 
 
+def notify_stop(saved):
+    if not (ROOT/'.saveandstop').exists(): return
+    import requests
+    token=os.environ.get('TELEGRAM_BOT_TOKEN','')
+    admin=os.environ.get('TELEGRAM_CHAT_ID','')
+    if not token or not admin.isdigit():
+        print('Stop notification not configured'); return
+    message = ('✅ توقف امن: دیتابیس رمزگذاری و در GitHub ذخیره شد. اکنون می‌توانید کد جدید را جایگزین و Run بعدی را اجرا کنید.'
+               if saved else '⚠️ توقف انجام شد اما ذخیره GitHub تأیید نشد؛ آخرین نسخه پشتیبان را بررسی کنید.')
+    if os.environ.get('GITHUB_SERVER_URL') and os.environ.get('GITHUB_REPOSITORY') and os.environ.get('GITHUB_RUN_ID'):
+        message += '\n'+os.environ['GITHUB_SERVER_URL']+'/'+os.environ['GITHUB_REPOSITORY']+'/actions/runs/'+os.environ['GITHUB_RUN_ID']
+    try:
+        session=requests.Session(); session.trust_env=False
+        r=session.post(f'https://api.telegram.org/bot{token}/sendMessage',data={'chat_id':admin,'text':message},timeout=20)
+        print('Stop notification delivered' if r.ok and r.json().get('ok') else 'Stop notification failed; check Actions steps')
+    except Exception:
+        print('Stop notification failed; check Actions steps')
+
+
 if __name__=='__main__':
     os.umask(0o077)
     action=sys.argv[1]
     if action=='restore': restore()
     elif action=='seal': seal()
+    elif action=='notify': notify_stop(os.environ.get('STATE_SAVED')=='success')
     elif action=='seconds':
         now=dt.datetime.now(dt.timezone.utc); print(seconds_remaining(now))
     else: raise SystemExit('Unknown command')
