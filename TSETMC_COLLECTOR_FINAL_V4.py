@@ -150,7 +150,7 @@ PERSONAL_ALERT_MAX_AGE_SECONDS = max(60, int(os.getenv("PERSONAL_ALERT_MAX_AGE_S
 SNAPSHOT_SECONDS = max(15, int(os.getenv("SNAPSHOT_SECONDS", "30")))
 HEAVY_REFRESH_SECONDS = max(60, int(os.getenv("HEAVY_REFRESH_SECONDS", "300")))
 EXPORT_HISTORY_SHEETS = os.getenv("TSETMC_EXPORT_HISTORY", "0") == "1"
-COLLECTOR_VERSION = "2026-11-28.3-v4-github"
+COLLECTOR_VERSION = "2026-11-28.4-v4-github-abad"
 ADMIN_INBOX_ID = os.getenv("TELEGRAM_ADMIN_INBOX_ID", "").strip()
 REPORT_DIR_OVERRIDE = os.getenv("NABZ_DATA_DIR", "").strip()
 REQUIRE_EXISTING_DB = os.getenv("NABZ_REQUIRE_EXISTING_DB", "0") == "1"
@@ -256,6 +256,7 @@ SYMBOLS = [
     "کاوه",
     "ثامید",
     "خزامیا",
+    "آباد",
 ]
 
 # Market indices are collected separately from stocks on every run.
@@ -2887,6 +2888,9 @@ def import_v4_history(conn, baseline):
 
 
 def find_symbol_online(symbol):
+    # Confirmed by ABAD_INSTRUMENT.json (2026-11-28), ordinary equity.
+    if symbol == "آباد":
+        return "59612098290740355"
     encoded = requests.utils.quote(symbol, safe="")
 
     p = api_get(
@@ -5397,7 +5401,7 @@ def bot_welcome(conn, uid, edit_message_id=None, force_check=False):
         "⛔ هنوز عضو کانال نیستید" if member is False else "⚠️ امکان بررسی عضویت فعلاً وجود ندارد")
     bot_present(uid, "📡 به نبض تابلو خوش آمدید!\n\n"
              "می‌توانید نمادها و هشدارهای دلخواهتان را برای دریافت پیام خصوصی انتخاب کنید.\n"
-             "هشدارهای عمومی هر ۹ نماد مثل گذشته در کانال منتشر می‌شوند.\n\n"
+             f"هشدارهای عمومی هر {str(len(SYMBOLS)).translate(str.maketrans('0123456789', '۰۱۲۳۴۵۶۷۸۹'))} نماد مثل گذشته در کانال منتشر می‌شوند.\n\n"
              + state + "\n\nبرای ارتباط با مدیر، «پیام به مدیر» را انتخاب کنید.",
              bot_home_buttons(), edit_message_id)
 
