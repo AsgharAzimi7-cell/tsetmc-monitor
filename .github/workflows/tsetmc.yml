@@ -2,18 +2,24 @@ name: TSETMC Automatic Collector
 
 on:
   schedule:
-    - cron: '30 3 * * 6,0-3'
+    # UTC; market window 05:15–09:00 UTC (08:45–12:30 Tehran).
+    # Telegram: 08:30–22:00 Tehran, every day. Three sequential slices.
+    - cron: '0 5 * * *'
+    - cron: '35 9 * * *'
+    - cron: '10 14 * * *'
   workflow_dispatch:
     inputs:
-      seed_run:
-        description: 'Old run ID (first migration only)'
+      migrate_v3:
+        description: 'First V4 run only: restore latest encrypted V3 database'
         required: false
-        type: string
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   actions: read
 
+# Same group as V3; never cancel a running database writer to start another.
 concurrency:
   group: nabz-collector
   cancel-in-progress: false
@@ -22,88 +28,72 @@ jobs:
   collect:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 360
-
+    timeout-minutes: 350
+    env:
+      NABZ_DATA_DIR: ${{ github.workspace }}/runtime
+      PYTHONUNBUFFERED: '1'
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-
       - run: pip install -r requirements.txt
-
-      - name: Restore database
+      - name: Restore database and latest report
         id: restore
         env:
           GH_TOKEN: ${{ github.token }}
-          DB_KEY: ${{ secrets.NABZ_DB_KEY }}
-          SEED_RUN: ${{ inputs.seed_run }}
-        run: |
-          set -eu
-          : "${DB_KEY:?Missing NABZ_DB_KEY}"
-
-          latest=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=nabz-state-v3&per_page=100" --jq '
-            [.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main"
-              and .workflow_run.head_repository_id == .workflow_run.repository_id)]
-            | max_by(.id) | .workflow_run.id // empty')
-
-          if [[ -n "$SEED_RUN" ]]; then
-            [[ "$SEED_RUN" =~ ^[0-9]+$ && -z "$latest" ]] || {
-              echo "Invalid run ID or migration already completed"; exit 1;
-            }
-            gh run download "$SEED_RUN" -n "tsetmc-$SEED_RUN" -D "$RUNNER_TEMP/old"
-            cp "$RUNNER_TEMP/old/TSETMC_LOCAL_HISTORY.db" .
-          else
-            : "${latest:?No encrypted backup found. Check migration or backup retention.}"
-            gh run download "$latest" -n nabz-state-v3 -D "$RUNNER_TEMP/state"
-            gpg --batch --pinentry-mode loopback --passphrase-fd 0 \
-              -o TSETMC_LOCAL_HISTORY.db -d "$RUNNER_TEMP/state/state.gpg" <<< "$DB_KEY"
-          fi
-
-          test -s TSETMC_LOCAL_HISTORY.db
-          test "$(sqlite3 -readonly TSETMC_LOCAL_HISTORY.db 'PRAGMA quick_check;')" = ok
-
-      - name: Run collector
-        if: inputs.seed_run == ''
+          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
+          MIGRATE_V3: ${{ inputs.migrate_v3 || false }}
+        run: python github_support/state.py restore
+      - name: Run collector and daytime bot (one time slice)
+        id: service
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+          TELEGRAM_ADMIN_INBOX_ID: ${{ secrets.TELEGRAM_ADMIN_INBOX_ID }}
           TSETMC_PROXY: ${{ secrets.TSETMC_PROXY }}
           TSETMC_PROXIES: ${{ secrets.TSETMC_PROXIES }}
           TELEGRAM_CHANNEL_USERNAME: NabzTablo
+          NABZ_MARKET_HOLIDAYS: ${{ vars.NABZ_MARKET_HOLIDAYS }}
           COLLECTOR_MODE: '1'
-          COLLECTOR_CONTINUOUS: '0'
+          COLLECTOR_CONTINUOUS: '1'
+          NABZ_REQUIRE_EXISTING_DB: '1'
           SNAPSHOT_SECONDS: '30'
-        run: python -u TSETMC_COLLECTOR_FINAL_v3_PERSONAL_CHANNEL.py
-
-      - name: Encrypt database
+          HEAVY_REFRESH_SECONDS: '300'
+        shell: bash
+        run: |
+          set -eu
+          umask 077
+          seconds=$(python github_support/state.py seconds)
+          echo "Time slice until next scheduled handoff or 22:00: $seconds seconds"
+          if [[ "$seconds" == 0 ]]; then echo "Outside service window; save restored state only"; exit 0; fi
+          # SIGTERM requests graceful DB/worker shutdown. Hard limit is a last resort.
+          set +e
+          timeout --signal=TERM --kill-after=480s "${seconds}s" python -u TSETMC_COLLECTOR_FINAL_V4.py
+          rc=$?
+          set -e
+          if [[ "$rc" == 124 ]]; then echo 'Scheduled handoff'; exit 0; fi
+          exit "$rc"
+      - name: Encrypt database and latest report
         id: seal
         if: "!cancelled() && steps.restore.outcome == 'success'"
         env:
-          DB_KEY: ${{ secrets.NABZ_DB_KEY }}
-        run: |
-          set -eu
-          sqlite3 -readonly TSETMC_LOCAL_HISTORY.db ".backup '$RUNNER_TEMP/snapshot.db'"
-          test "$(sqlite3 -readonly "$RUNNER_TEMP/snapshot.db" 'PRAGMA quick_check;')" = ok
-          gpg --batch --pinentry-mode loopback --passphrase-fd 0 \
-            --symmetric --cipher-algo AES256 -o state.gpg "$RUNNER_TEMP/snapshot.db" <<< "$DB_KEY"
-
-      - name: Save encrypted database
+          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
+        run: python github_support/state.py seal
+      - name: Save encrypted state
         if: "!cancelled() && steps.seal.outcome == 'success'"
         uses: actions/upload-artifact@v4
         with:
-          name: nabz-state-v3
-          path: state.gpg
+          name: nabz-state-v4-${{ github.run_id }}-${{ github.run_attempt }}
+          path: handoff/*.gpg
           if-no-files-found: error
-          retention-days: 90
-
-      - name: Save Excel reports
-        if: "!cancelled() && inputs.seed_run == ''"
+          retention-days: 7
+      - name: Save new Excel reports
+        if: "!cancelled() && steps.seal.outcome == 'success'"
         uses: actions/upload-artifact@v4
         with:
           name: tsetmc-reports-${{ github.run_id }}-${{ github.run_attempt }}
-          path: TSETMC_*.xlsx
+          path: new-reports/*.xlsx
           if-no-files-found: ignore
           retention-days: 30
