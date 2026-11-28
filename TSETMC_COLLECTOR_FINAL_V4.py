@@ -150,7 +150,7 @@ PERSONAL_ALERT_MAX_AGE_SECONDS = max(60, int(os.getenv("PERSONAL_ALERT_MAX_AGE_S
 SNAPSHOT_SECONDS = max(15, int(os.getenv("SNAPSHOT_SECONDS", "30")))
 HEAVY_REFRESH_SECONDS = max(60, int(os.getenv("HEAVY_REFRESH_SECONDS", "300")))
 EXPORT_HISTORY_SHEETS = os.getenv("TSETMC_EXPORT_HISTORY", "0") == "1"
-COLLECTOR_VERSION = "2026-11-28.5-v4-github-abad-myket"
+COLLECTOR_VERSION = "2026-11-28.6-v4-github-ui"
 ADMIN_INBOX_ID = os.getenv("TELEGRAM_ADMIN_INBOX_ID", "").strip()
 REPORT_DIR_OVERRIDE = os.getenv("NABZ_DATA_DIR", "").strip()
 REQUIRE_EXISTING_DB = os.getenv("NABZ_REQUIRE_EXISTING_DB", "0") == "1"
@@ -422,6 +422,9 @@ def api_get(path, symbol="", endpoint="", allow_fail=True):
     started = time.time()
 
     for attempt in range(1, MAX_RETRIES + 1):
+        if COLLECTOR_MODE and SERVICE_STOP.is_set():
+            if allow_fail: return None
+            raise RuntimeError("Service stopping")
         try:
             r = tsetmc_session().get(url, timeout=REQUEST_TIMEOUT)
             if r.status_code in (429, 500, 502, 503, 504):
@@ -803,6 +806,12 @@ def connect_db():
     conn.execute("""CREATE TABLE IF NOT EXISTS bot_report_requests_v4 (
         user_id INTEGER NOT NULL, message_id INTEGER NOT NULL, created REAL NOT NULL,
         PRIMARY KEY(user_id,message_id))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS bot_ticket_replies_v4 (
+        ticket_id INTEGER NOT NULL, admin_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+        created REAL NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL,
+        PRIMARY KEY(admin_id,message_id))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS bot_callbacks_v4 (
+        callback_id TEXT PRIMARY KEY, created REAL NOT NULL)""")
     conn.commit()
     return conn
 
@@ -2210,6 +2219,8 @@ def compose_market_reports(conn, live, flow_candidates, price_candidates, observ
                     duration_override=(sum(_hms_to_seconds(b["captured_at"])-_hms_to_seconds(a["captured_at"])
                                            for a,b in item["segments"])/60
                                        if item["segments"] and not item.get("price_signal") else None))
+        item["report"]["categories"] = sorted(set(bot_receipt_categories(text, {}) +
+            [c for title in item["extras"] for c in bot_receipt_categories(title, {})]))
         messages.append(MarketAlert(text, item["report"]))
     return messages
 
@@ -2225,7 +2236,7 @@ def acknowledge_market_alert(conn, message, target):
 
 def deliver_market_alert(conn, message):
     if not isinstance(message, MarketAlert):
-        return telegram_broadcast_message(message, parse_mode="HTML")
+        raise TypeError("Market alerts require symbol/date metadata; wrap in MarketAlert")
     sent = False
     r = message.report
     for target in market_targets():
@@ -3087,7 +3098,7 @@ def rolling_mean(values, period):
             q.pop(0)
 
         valid = [float(x) for x in q if x is not None]
-        out.append(sum(valid) / len(valid) if valid else None)
+        out.append(sum(valid) / period if len(valid) == period else None)
 
     return out
 
@@ -3128,7 +3139,7 @@ def rsi_wilder(values, period=14):
     avg_loss = sum(losses[1:period + 1]) / period
 
     out[period] = (
-        100.0
+        50.0 if avg_gain == 0 and avg_loss == 0 else 100.0
         if avg_loss == 0
         else 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
     )
@@ -3138,7 +3149,7 @@ def rsi_wilder(values, period=14):
         avg_loss = ((period - 1) * avg_loss + losses[i]) / period
 
         out[i] = (
-            100.0
+            50.0 if avg_gain == 0 and avg_loss == 0 else 100.0
             if avg_loss == 0
             else 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
         )
@@ -5216,6 +5227,7 @@ def run_fast_snapshot(conn):
     retry_market_outbox(conn)
 
     for symbol in SYMBOLS:
+        if SERVICE_STOP.is_set(): break
         try:
             live = collect_fast_symbol(conn, symbol)
             live_data.append(live)
@@ -5259,6 +5271,7 @@ def run_once(conn, output_path=None):
     live_data = []
 
     for symbol in SYMBOLS:
+        if SERVICE_STOP.is_set(): raise RuntimeError("Service stopping; preserving previous complete report")
         print(f"Fetching {symbol} ...")
         try:
             live = collect_live_symbol(conn, symbol)
@@ -5275,6 +5288,7 @@ def run_once(conn, output_path=None):
     if not live_data:
         raise RuntimeError("No live symbol data collected.")
 
+    if SERVICE_STOP.is_set(): raise RuntimeError("Service stopping; preserving previous complete report")
     print("Fetching market indices ...")
     try:
         market_indices, index_history = collect_market_indices(conn)
@@ -5333,19 +5347,23 @@ def bot_api(method, params=None, timeout=20):
         return None
 
 
-def bot_send(chat_id, text, buttons=None):
+def bot_send(chat_id, text, buttons=None, parse_mode=None):
     payload = {"chat_id": str(chat_id), "text": str(text)[:3900],
                "disable_web_page_preview": "true"}
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
     if buttons is not None:
         payload["reply_markup"] = json.dumps({"inline_keyboard": buttons}, ensure_ascii=False)
     return bot_api("sendMessage", payload)
 
 
-def bot_present(chat_id, text, buttons=None, edit_message_id=None):
+def bot_present(chat_id, text, buttons=None, edit_message_id=None, parse_mode=None):
     """Update an inline menu in place so each tap does not flood the user's chat."""
     if edit_message_id is not None:
         payload = {"chat_id": str(chat_id), "message_id": int(edit_message_id),
                    "text": str(text)[:3900], "disable_web_page_preview": "true"}
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
         if buttons is not None:
             payload["reply_markup"] = json.dumps({"inline_keyboard": buttons}, ensure_ascii=False)
         outcome = bot_api("editMessageText", payload)
@@ -5353,7 +5371,7 @@ def bot_present(chat_id, text, buttons=None, edit_message_id=None):
             return outcome
         # "message is not modified" is benign; no duplicate message is needed.
         return None
-    return bot_send(chat_id, text, buttons)
+    return bot_send(chat_id, text, buttons, parse_mode)
 
 
 def bot_user_upsert(conn, actor):
@@ -5401,29 +5419,87 @@ def bot_channel_membership(conn, uid, force=False):
     return member
 
 
-def bot_home_buttons():
-    buttons = [[{"text": "📈 انتخاب نمادها", "callback_data": "p:menu:symbols"},
-                {"text": "🔔 انتخاب هشدارها", "callback_data": "p:menu:alerts"}],
-               [{"text": "📋 تنظیمات من", "callback_data": "p:menu:settings"},
-                {"text": "✉️ پیام به مدیر", "callback_data": "p:contact"}]]
+_FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+BOT_ALERT_HELP = {
+    "real_buy": "خرید درشت از سوی حقیقی‌ها",
+    "real_sell": "فروش درشت از سوی حقیقی‌ها",
+    "legal": "معاملات حقوقی‌ها",
+    "queue": "تشکیل، بازشدن و تغییر صف",
+    "order": "کم یا زیاد شدن سفارش‌های بزرگ تابلو",
+    "bearish": "ریزش قیمت و فشار فروش",
+    "volume": "حجم معاملات بیش از حد معمول",
+    "eod": "خلاصه‌ی بازار بعد از بسته‌شدن",
+}
+
+
+def fa_num(value):
+    return str(value).translate(_FA_DIGITS)
+
+
+def bot_user_state(conn, uid):
+    """Everything a screen needs about one user, read once."""
+    row = conn.execute("SELECT enabled,blocked,daily_limit FROM bot_users WHERE user_id=?", (uid,)).fetchone()
+    symbols = [r["symbol"] for r in conn.execute(
+        "SELECT symbol FROM bot_user_symbols WHERE user_id=? ORDER BY symbol", (uid,))]
+    cats = [r["category"] for r in conn.execute(
+        "SELECT category FROM bot_user_categories WHERE user_id=?", (uid,))
+        if r["category"] in BOT_ALERT_CATEGORIES]
+    return {"active": bool(row and row["enabled"] and not row["blocked"]),
+            "blocked": bool(row and row["blocked"]),
+            "limit": row["daily_limit"] if row else -1,
+            "symbols": symbols, "cats": cats,
+            "member": bot_channel_membership(conn, uid)}
+
+
+def bot_home_buttons(active=None, member=True):
+    """Main menu.  active=None keeps the old behaviour for callers that have no user state."""
+    buttons = [[{"text": "⚡ شروع سریع", "callback_data": "p:quick"}],
+               [{"text": "📈 نمادها", "callback_data": "p:menu:symbols"},
+                {"text": "🔔 هشدارها", "callback_data": "p:menu:alerts"}],
+               [{"text": "📋 تنظیمات من", "callback_data": "p:menu:settings"}]]
+    if active is True:
+        buttons[-1].append({"text": "🔕 توقف موقت", "callback_data": "p:pause"})
+    elif active is False:
+        buttons[-1].append({"text": "🔔 فعال‌سازی", "callback_data": "p:resume"})
+    buttons.append([{"text": "ℹ️ راهنما", "callback_data": "p:help"},
+                    {"text": "✉️ پیام به مدیر", "callback_data": "p:contact"}])
     if TELEGRAM_CHANNEL_USERNAME:
-        buttons.append([{"text": "📢 عضویت در کانال", "url": f"https://t.me/{TELEGRAM_CHANNEL_USERNAME}"}])
-    buttons.append([{"text": "✅ بررسی عضویت کانال", "callback_data": "p:member"}])
+        buttons.append([{"text": "📢 کانال نبض تابلو", "url": f"https://t.me/{TELEGRAM_CHANNEL_USERNAME}"}])
+    if member is not True:
+        buttons.append([{"text": "✅ بررسی عضویت کانال", "callback_data": "p:member"}])
     return buttons
 
 
-def bot_welcome(conn, uid, edit_message_id=None, force_check=False):
+def bot_welcome(conn, uid, edit_message_id=None, force_check=False, name=None):
     member = bot_channel_membership(conn, uid, force=force_check)
-    state = "✅ عضویت کانال تأیید شد" if member is True else (
-        "⛔ هنوز عضو کانال نیستید" if member is False else "⚠️ امکان بررسی عضویت فعلاً وجود ندارد")
-    bot_present(uid, "📡 به نبض تابلو خوش آمدید!\n\n"
-             "می‌توانید نمادها و هشدارهای دلخواهتان را برای دریافت پیام خصوصی انتخاب کنید.\n"
-             f"هشدارهای عمومی هر {str(len(SYMBOLS)).translate(str.maketrans('0123456789', '۰۱۲۳۴۵۶۷۸۹'))} نماد مثل گذشته در کانال منتشر می‌شوند.\n\n"
-             + state + "\n\nبرای ارتباط با مدیر، «پیام به مدیر» را انتخاب کنید.",
-             bot_home_buttons(), edit_message_id)
+    st = bot_user_state(conn, uid)
+    n_sym, n_cat = len(st["symbols"]), len(st["cats"])
+    tick = lambda ok: "✅" if ok else "⬜"
+    member_line = ("عضویت در کانال" if member is not None else "عضویت در کانال (فعلاً قابل بررسی نیست ⚠️)")
+    if member is not True:
+        hint = "👈 اول در کانال عضو شوید، بعد «بررسی عضویت کانال» را بزنید."
+    elif not n_sym:
+        hint = "👈 گام بعد: روی «📈 نمادها» بزنید و نمادهای دلخواهتان را انتخاب کنید."
+    elif not n_cat:
+        hint = "👈 گام بعد: روی «🔔 هشدارها» بزنید و نوع هشدارها را انتخاب کنید."
+    elif not st["active"]:
+        hint = "🔕 هشدارهای خصوصی متوقف است؛ «🔔 فعال‌سازی» را بزنید."
+    else:
+        hint = "🎉 همه‌چیز آماده است؛ هشدارهای انتخابی را همین‌جا خصوصی دریافت می‌کنید."
+    greet = f"سلام {html.escape(str(name))} 👋\n" if name else ""
+    text = (f"📡 <b>نبض تابلو</b>\n{greet}"
+            "هشدارهای بازار را فقط برای نمادها و موضوعاتی که خودتان انتخاب می‌کنید، خصوصی دریافت کنید.\n\n"
+            "<b>راه‌اندازی در ۳ قدم</b>\n"
+            f"{tick(member is True)} ۱) {member_line}\n"
+            f"{tick(n_sym)} ۲) انتخاب نماد ({fa_num(n_sym)} از {fa_num(len(SYMBOLS))})\n"
+            f"{tick(n_cat)} ۳) انتخاب هشدار ({fa_num(n_cat)} از {fa_num(len(BOT_ALERT_CATEGORIES))})\n\n"
+            f"{hint}\n\n"
+            f"ℹ️ هشدارهای عمومی هر {fa_num(len(SYMBOLS))} نماد مثل گذشته در کانال منتشر می‌شوند.")
+    bot_present(uid, text, bot_home_buttons(st["active"], member), edit_message_id, "HTML")
 
 
-def bot_symbols_menu(conn, uid, edit_message_id=None):
+def bot_symbols_menu(conn, uid, edit_message_id=None, note=""):
     selected = {r["symbol"] for r in conn.execute(
         "SELECT symbol FROM bot_user_symbols WHERE user_id=?", (uid,))}
     buttons = []
@@ -5433,9 +5509,13 @@ def bot_symbols_menu(conn, uid, edit_message_id=None):
                         for symbol in SYMBOLS[offset:offset+3]])
     buttons += [[{"text": "☑️ انتخاب همه", "callback_data": "p:s:all"},
                  {"text": "🧹 حذف همه", "callback_data": "p:s:none"}],
-                [{"text": "🏠 منوی اصلی", "callback_data": "p:menu:home"}]]
-    bot_present(uid, f"📈 انتخاب نمادها ({len(selected)} از {len(SYMBOLS)})\n"
-                "روی هر نماد بزنید تا فعال یا غیرفعال شود.", buttons, edit_message_id)
+                [{"text": "🔔 بعدی: هشدارها", "callback_data": "p:menu:alerts"},
+                 {"text": "🏠 منوی اصلی", "callback_data": "p:menu:home"}]]
+    text = (f"📈 <b>انتخاب نمادها</b> ({fa_num(len(selected))} از {fa_num(len(SYMBOLS))})\n"
+            + (f"{note}\n" if note else "")
+            + "\nروی هر نماد بزنید تا فعال یا غیرفعال شود؛ تغییرات در بات ثبت می‌شود.\n"
+            f"💡 نام نماد (مثلاً «{html.escape(SYMBOLS[0])}») را بنویسید تا سریع اضافه یا حذف شود.")
+    bot_present(uid, text, buttons, edit_message_id, "HTML")
 
 
 def bot_alerts_menu(conn, uid, edit_message_id=None):
@@ -5446,30 +5526,85 @@ def bot_alerts_menu(conn, uid, edit_message_id=None):
                for cat, label in BOT_ALERT_CATEGORIES.items()]
     buttons.append([{"text": "☑️ همه هشدارها", "callback_data": "p:t:all"},
                     {"text": "🧹 حذف همه", "callback_data": "p:t:none"}])
-    buttons.append([{"text": "🏠 منوی اصلی", "callback_data": "p:menu:home"}])
-    bot_present(uid, f"🔔 انتخاب هشدارها ({len(selected)} از {len(BOT_ALERT_CATEGORIES)})\n"
-                "فقط موارد انتخاب‌شده برایتان ارسال می‌شود.", buttons, edit_message_id)
+    buttons.append([{"text": "📈 نمادها", "callback_data": "p:menu:symbols"},
+                    {"text": "🏠 منوی اصلی", "callback_data": "p:menu:home"}])
+    guide = "\n".join(f"• {BOT_ALERT_CATEGORIES[c].split(' ', 1)[0]} {BOT_ALERT_HELP.get(c, '')}"
+                      for c in BOT_ALERT_CATEGORIES)
+    text = (f"🔔 <b>انتخاب هشدارها</b> ({fa_num(len(selected))} از {fa_num(len(BOT_ALERT_CATEGORIES))})\n"
+            "فقط موارد انتخاب‌شده برایتان ارسال می‌شود و هر تغییر در بات ثبت می‌شود.\n\n"
+            f"{guide}")
+    bot_present(uid, text, buttons, edit_message_id, "HTML")
 
 
 def bot_settings(conn, uid, edit_message_id=None):
-    row = conn.execute("SELECT * FROM bot_users WHERE user_id=?", (uid,)).fetchone()
+    row = conn.execute("SELECT 1 FROM bot_users WHERE user_id=?", (uid,)).fetchone()
     if not row:
         return
-    symbols = [r["symbol"] for r in conn.execute(
-        "SELECT symbol FROM bot_user_symbols WHERE user_id=? ORDER BY symbol", (uid,))]
-    cats = [BOT_ALERT_CATEGORIES[r["category"]] for r in conn.execute(
-        "SELECT category FROM bot_user_categories WHERE user_id=?", (uid,))
-        if r["category"] in BOT_ALERT_CATEGORIES]
-    member = bot_channel_membership(conn, uid)
-    mode = "فعال" if row["enabled"] and not row["blocked"] else "غیرفعال"
-    member_desc = "تأییدشده" if member is True else ("عضو نیست" if member is False else "نامشخص")
-    bot_present(uid, "📋 تنظیمات شخصی شما\n\n"
-             f"وضعیت هشدار: {mode}\nعضویت کانال: {member_desc}\n"
-             f"نمادها: {', '.join(symbols) if symbols else 'هنوز انتخاب نشده'}\n"
-             f"هشدارها: {', '.join(cats) if cats else 'هنوز انتخاب نشده'}\n"
-             f"سقف روزانه: {'نامحدود' if row['daily_limit'] < 0 else row['daily_limit']}\n\n"
-             "دستور توقف: /stop   |   فعال‌سازی: /resume",
-             [[{"text": "🏠 منوی اصلی", "callback_data": "p:menu:home"}]], edit_message_id)
+    st = bot_user_state(conn, uid)
+    member = st["member"]
+    mode = "🔔 فعال" if st["active"] else ("⛔ مسدود" if st["blocked"] else "🔕 متوقف")
+    member_desc = "✅ تأیید شده" if member is True else ("⬜ عضو نیستید" if member is False else "⚠️ نامشخص")
+    symbols = ("، ".join(st["symbols"]) if st["symbols"] else "هنوز انتخاب نشده")
+    cats = "\n".join(f"  {BOT_ALERT_CATEGORIES[c]}" for c in st["cats"]) or "  هنوز انتخاب نشده"
+    limit = "نامحدود" if st["limit"] < 0 else fa_num(st["limit"])
+    ready = member is True and st["symbols"] and st["cats"] and st["active"]
+    text = ("📋 <b>تنظیمات شخصی شما</b>\n\n"
+            f"وضعیت هشدار: <b>{mode}</b>\n"
+            f"عضویت کانال: {member_desc}\n"
+            f"سقف روزانه: {limit}\n\n"
+            f"📈 <b>نمادها</b> ({fa_num(len(st['symbols']))})\n{html.escape(symbols)}\n\n"
+            f"🔔 <b>هشدارها</b> ({fa_num(len(st['cats']))})\n{cats}\n\n"
+            + ("🎉 آماده‌ی دریافت هشدار خصوصی هستید."
+               if ready else "⚠️ برای دریافت هشدار خصوصی، عضویت کانال، حداقل یک نماد و یک هشدار لازم است."))
+    toggle = ({"text": "🔕 توقف موقت", "callback_data": "p:pause"} if st["active"]
+              else {"text": "🔔 فعال‌سازی", "callback_data": "p:resume"})
+    bot_present(uid, text,
+                [[{"text": "📈 نمادها", "callback_data": "p:menu:symbols"},
+                  {"text": "🔔 هشدارها", "callback_data": "p:menu:alerts"}],
+                 [toggle, {"text": "🏠 منوی اصلی", "callback_data": "p:menu:home"}]],
+                edit_message_id, "HTML")
+
+
+def bot_help_text():
+    return ("ℹ️ <b>راهنمای نبض تابلو</b>\n\n"
+            "📈 /symbols — انتخاب نمادها\n"
+            "🔔 /alerts — انتخاب هشدارها\n"
+            "📋 /settings — تنظیمات من\n"
+            "🔕 /stop — توقف موقت هشدارها\n"
+            "🔔 /resume — فعال‌سازی دوباره\n"
+            "✉️ /contact — پیام به مدیر\n"
+            "🔒 /privacy — حریم خصوصی\n\n"
+            f"💡 نام یک نماد (مثلاً «{html.escape(SYMBOLS[0])}») را بنویسید تا سریع اضافه یا حذف شود.")
+
+
+def bot_match_symbol(text):
+    """Match a typed symbol name (Arabic/Persian letter variants, spaces and # tolerated)."""
+    def norm(value):
+        value = str(value).replace("ي", "ی").replace("ك", "ک").lstrip("#")
+        return "".join(ch for ch in value if ch not in " \u200c\u200f\u200e_")
+    wanted = norm(text)
+    if not wanted:
+        return None
+    for symbol in SYMBOLS:
+        if norm(symbol) == wanted:
+            return symbol
+    return None
+
+
+def bot_set_commands():
+    """Fill Telegram's '/' menu once per run; failures are harmless."""
+    user = [("start", "منوی اصلی"), ("symbols", "انتخاب نمادها"), ("alerts", "انتخاب هشدارها"),
+            ("settings", "تنظیمات من"), ("stop", "توقف موقت هشدارها"), ("resume", "فعال‌سازی دوباره"),
+            ("help", "راهنما"), ("contact", "پیام به مدیر"), ("privacy", "حریم خصوصی")]
+    admin = [("stats", "آمار کاربران"), ("users", "فهرست کاربران"), ("inbox", "پیام‌های باز"),
+             ("report", "گزارش اکسل"), ("status", "وضعیت سرویس"),
+             ("saveandstop", "ذخیره و توقف امن"), ("history", "تاریخچه پیام"), ("cancelreply", "لغو پاسخ"), ("reopen", "بازگشایی پیام بسته‌شده")]
+    def pack(items):
+        return json.dumps([{"command": c, "description": d} for c, d in items], ensure_ascii=False)
+    bot_api("setMyCommands", {"commands": pack(user)})
+    if str(TELEGRAM_CHAT_ID or "").lstrip("-").isdigit():
+        bot_api("setMyCommands", {"commands": pack(user + admin),
+                                  "scope": json.dumps({"type": "chat", "chat_id": int(TELEGRAM_CHAT_ID)})})
 
 
 def bot_stats(conn):
@@ -5538,11 +5673,26 @@ def bot_callback(conn, callback):
     elif data == "p:menu:settings":
         bot_settings(conn, uid, menu_id)
     elif data == "p:contact":
+        if bot_is_admin(uid): bot_send(uid,"برای تست تماس از حساب عضو استفاده کنید."); return
         conn.execute("UPDATE bot_users SET contact_mode=1 WHERE user_id=?", (uid,))
         conn.commit()
         bot_send(uid, "✉️ پیامتان را برای مدیر بنویسید و ارسال کنید.\n"
                  "متن یا عکس، فایل و پیام صوتی قابل ارسال است.\n"
                  "برای لغو، /cancel را بفرستید.")
+    elif data == "p:quick":
+        # One tap: every alert type on, then straight to choosing symbols.
+        conn.executemany("INSERT OR IGNORE INTO bot_user_categories VALUES(?,?)",
+                         [(uid, category) for category in BOT_ALERT_CATEGORIES])
+        conn.execute("UPDATE bot_users SET enabled=1 WHERE user_id=? AND blocked=0", (uid,))
+        conn.commit()
+        bot_symbols_menu(conn, uid, menu_id, "⚡ همه‌ی انواع هشدار فعال شد؛ حالا نمادهایتان را انتخاب کنید.")
+    elif data in ("p:pause", "p:resume"):
+        conn.execute("UPDATE bot_users SET enabled=? WHERE user_id=?", (1 if data == "p:resume" else 0, uid))
+        conn.commit()
+        bot_welcome(conn, uid, menu_id)
+    elif data == "p:help":
+        bot_present(uid, bot_help_text(), [[{"text": "🏠 منوی اصلی", "callback_data": "p:menu:home"}]],
+                    menu_id, "HTML")
     elif data.startswith("p:s:"):
         value = data[4:]
         if value == "all":
@@ -5568,6 +5718,7 @@ def bot_callback(conn, callback):
 
 
 def bot_contact_send(conn, uid, message):
+    if bot_is_admin(uid): return
     if not admin_inbox():
         bot_send(uid, "ارتباط با مدیر فعلاً در دسترس نیست."); return
     user = conn.execute("SELECT * FROM bot_users WHERE user_id=?", (uid,)).fetchone()
@@ -5601,9 +5752,15 @@ def admin_inbox():
 
 
 def admin_buttons(ticket, status="open"):
-    if status == "closed": return []
+    if status == "closed":
+        return [[{"text":"🔓 بازگشایی","callback_data":f"a:reopen:{ticket}"},
+                 {"text":"📜 تاریخچه","callback_data":f"a:history:{ticket}"}]]
+    if status == "confirm":
+        return [[{"text":"تأیید بستن","callback_data":f"a:confirm:{ticket}"},
+                 {"text":"لغو","callback_data":f"a:keep:{ticket}"}]]
     return [[{"text":"↩️ پاسخ به کاربر","callback_data":f"a:reply:{ticket}"},
-             {"text":"✅ رسیدگی شد","callback_data":f"a:close:{ticket}"}]]
+             {"text":"✅ رسیدگی شد","callback_data":f"a:close:{ticket}"}],
+            [{"text":"📜 تاریخچه","callback_data":f"a:history:{ticket}"}]]
 
 
 def bot_admin_callback(conn, cb):
@@ -5619,18 +5776,50 @@ def bot_admin_callback(conn, cb):
     ticket = int(parts[2]); row = conn.execute("SELECT * FROM bot_tickets_v4 WHERE id=?", (ticket,)).fetchone()
     if not row or row["header_id"] != msg.get("message_id") or row["status"] == "pending":
         answer("پیام هنوز آماده نیست."); return
-    if row["status"] == "closed": answer("قبلاً رسیدگی شده است."); return
-    if parts[1] == "reply":
-        prompt = bot_send(actor, f"✍️ برای پاسخ به پیام شماره {ticket} روی همین پیام Reply بزنید و جواب را ارسال کنید. برای لغو /cancelreply را بزنید.")
+    action = parts[1]
+    def buttons(status):
+        bot_api("editMessageReplyMarkup", {"chat_id":chat,"message_id":row["header_id"],
+            "reply_markup":json.dumps({"inline_keyboard":admin_buttons(ticket,status)},ensure_ascii=False)})
+    if action == "history":
+        bot_ticket_history(conn, actor, ticket); answer("تاریخچه در پی‌وی بات"); return
+    if action == "reopen" and row["status"] == "closed":
+        conn.execute("UPDATE bot_tickets_v4 SET status='open' WHERE id=?",(ticket,)); conn.commit()
+        buttons("open"); answer("بازگشایی شد"); return
+    if row["status"] == "closed": answer("ابتدا پیام را بازگشایی کنید."); return
+    if action == "reply":
+        active = conn.execute("SELECT ticket_id FROM bot_admin_reply_state_v4 WHERE admin_id=?",(actor,)).fetchone()
+        if active:
+            answer("پاسخ همین پیام در پی‌وی باز است." if active[0]==ticket else "ابتدا پاسخ قبلی را ارسال یا /cancelreply کنید."); return
+        prompt = bot_send(actor, f"✍️ پاسخ پیام شماره {ticket} را همین‌جا بنویسید؛ نیازی به Reply نیست. برای لغو /cancelreply را بزنید.")
         if prompt:
-            conn.execute("INSERT OR REPLACE INTO bot_admin_reply_state_v4 VALUES(?,?,?)", (actor,ticket,prompt["result"]["message_id"])); conn.commit()
+            conn.execute("INSERT OR REPLACE INTO bot_admin_reply_state_v4 VALUES(?,?,?)",(actor,ticket,prompt["result"]["message_id"]))
+            conn.execute("UPDATE bot_users SET contact_mode=0 WHERE user_id=?",(actor,)); conn.commit()
             answer("به پی‌وی بات بروید.")
         else: answer("ابتدا پی‌وی بات را باز کنید.")
-    elif parts[1] == "close":
+    elif action == "close":
+        meta_set(conn, f"ticket_close_confirm:{ticket}", "1")
+        buttons("confirm"); answer("بستن پیام را تأیید کنید.")
+    elif action == "keep":
+        meta_set(conn, f"ticket_close_confirm:{ticket}", "0")
+        buttons(row["status"]); answer("لغو شد.")
+    elif action == "confirm":
+        if meta_get(conn, f"ticket_close_confirm:{ticket}") != "1": answer("ابتدا رسیدگی شد را بزنید."); return
+        meta_set(conn, f"ticket_close_confirm:{ticket}", "0")
         conn.execute("UPDATE bot_tickets_v4 SET status='closed' WHERE id=?", (ticket,))
         conn.execute("DELETE FROM bot_admin_reply_state_v4 WHERE ticket_id=?", (ticket,)); conn.commit()
-        bot_api("editMessageReplyMarkup", {"chat_id":chat,"message_id":row["header_id"],"reply_markup":json.dumps({"inline_keyboard":[]})})
-        bot_send(chat, f"✅ پیام شماره {ticket} رسیدگی شد."); answer("ثبت شد.")
+        buttons("closed"); answer("رسیدگی شد.")
+
+
+def bot_ticket_history(conn, uid, ticket):
+    if not bot_is_admin(uid): return
+    row = conn.execute("SELECT * FROM bot_tickets_v4 WHERE id=?",(ticket,)).fetchone()
+    if not row: bot_send(uid,"پیام یافت نشد."); return
+    lines = [f"📜 تاریخچه پیام {ticket} | کاربر {row['user_id']} | وضعیت: {row['status']}",
+             f"کاربر ({row['kind']}): {row['body'] or 'پیوست در صندوق مدیریت'}"]
+    for r in conn.execute("SELECT * FROM bot_ticket_replies_v4 WHERE ticket_id=? ORDER BY created",(ticket,)):
+        stamp=datetime.fromtimestamp(r['created'],TEHRAN_TZ)
+        lines.append(f"مدیر | {jalali_date(stamp)} {stamp:%H:%M} | {r['kind']}: {r['body'] or 'پیوست'}")
+    for part in split_telegram_text("\n\n".join(lines)): bot_send(uid,part)
 
 
 def bot_admin_inbox_worker(conn):
@@ -5695,22 +5884,29 @@ def bot_admin_reply(conn, uid, message):
         return False
     text = str(message.get("text") or "")
     pending = conn.execute("SELECT s.ticket_id,s.prompt_id,t.user_id FROM bot_admin_reply_state_v4 s JOIN bot_tickets_v4 t ON t.id=s.ticket_id WHERE s.admin_id=?", (uid,)).fetchone()
-    if text.strip() == "/cancelreply":
-        conn.execute("DELETE FROM bot_admin_reply_state_v4 WHERE admin_id=?", (uid,)); conn.commit()
+    if text.strip() in ("/cancelreply", "/cancel") and (pending or text.strip()=="/cancelreply"):
+        conn.execute("DELETE FROM bot_admin_reply_state_v4 WHERE admin_id=?", (uid,)); conn.execute("UPDATE bot_users SET contact_mode=0 WHERE user_id=?",(uid,)); conn.commit()
         bot_send(uid,"پاسخ لغو شد."); return True
-    if pending and not text.startswith("/") and (message.get("reply_to_message") or {}).get("message_id") == pending["prompt_id"]:
+    if pending and not text.startswith("/"):
+        mid = message.get("message_id")
+        if not mid: return True
+        if conn.execute("SELECT 1 FROM bot_ticket_replies_v4 WHERE admin_id=? AND message_id=?",(uid,mid)).fetchone(): return True
         target = pending["user_id"]
-        ok = bool(bot_send(target, "📨 پاسخ مدیر نبض تابلو:\n\n"+text)) if text else bool(bot_api("copyMessage", {"chat_id":target,"from_chat_id":uid,"message_id":message.get("message_id")}))
+        kind = next((k for k in ("photo","document","voice","video","audio","animation","sticker","video_note") if message.get(k)), "text")
+        ok = bool(bot_send(target, "📨 پاسخ مدیر نبض تابلو:\n\n"+text)) if text else bool(bot_api("copyMessage", {"chat_id":target,"from_chat_id":uid,"message_id":mid}))
         if ok:
+            conn.execute("INSERT INTO bot_ticket_replies_v4 VALUES(?,?,?,?,?,?)",(pending["ticket_id"],uid,mid,time.time(),kind,text or str(message.get("caption") or "")))
             conn.execute("UPDATE bot_tickets_v4 SET status='answered' WHERE id=?", (pending["ticket_id"],))
             conn.execute("DELETE FROM bot_admin_reply_state_v4 WHERE admin_id=?", (uid,)); conn.commit()
             bot_send(uid,"✅ پاسخ ارسال شد.")
-            if admin_inbox(): bot_send(admin_inbox(),f"↩️ به پیام شماره {pending['ticket_id']} پاسخ داده شد.")
+            if admin_inbox(): bot_send(admin_inbox(),f"↩️ به پیام شماره {pending['ticket_id']} پاسخ داده شد.\n"+(text or "پیوست ارسال شد"))
         else: bot_send(uid,"⚠️ پاسخ تحویل نشد؛ دوباره تلاش کنید یا /cancelreply را بزنید.")
         return True
+
     reply_id = (message.get("reply_to_message") or {}).get("message_id")
     if not reply_id:
         return False
+    if not pending and conn.execute("SELECT 1 FROM bot_ticket_replies_v4 WHERE admin_id=? AND message_id=?", (uid,message.get("message_id"))).fetchone(): return True
     row = conn.execute("SELECT user_id FROM bot_admin_replies WHERE admin_message_id=?",
                        (reply_id,)).fetchone()
     if not row:
@@ -5739,6 +5935,22 @@ def bot_handle_message(conn, msg, live_data=None, report_state=None):
     command = text.split(None, 1)[0].split("@", 1)[0].lower() if text.startswith("/") else ""
     args = text.split(None, 1)[1].strip() if " " in text else ""
     if bot_is_admin(uid):
+        if command == "/saveandstop":
+            if not os.getenv("GITHUB_ACTIONS"):
+                bot_send(uid,"این دستور ذخیره GitHub فقط در اجرای GitHub فعال است."); return
+            bot_send(uid,"درخواست توقف ثبت شد؛ پس از پایان عملیات جاری و بارگذاری دیتابیس، پیام تأیید جداگانه دریافت می‌کنید.")
+            (APP_DIR / ".saveandstop").touch()
+            SERVICE_STOP.set(); return
+        if command == "/reopen" and args.isdigit():
+            ticket = int(args)
+            row = conn.execute("SELECT header_id,status FROM bot_tickets_v4 WHERE id=?",(ticket,)).fetchone()
+            if not row or row["status"] != "closed": bot_send(uid,"پیام بسته‌شده یافت نشد."); return
+            conn.execute("UPDATE bot_tickets_v4 SET status='open' WHERE id=?",(ticket,)); conn.commit()
+            if row["header_id"] and admin_inbox():
+                bot_api("editMessageReplyMarkup", {"chat_id":admin_inbox(),"message_id":row["header_id"],"reply_markup":json.dumps({"inline_keyboard":admin_buttons(ticket)},ensure_ascii=False)})
+            bot_send(uid,f"پیام {ticket} بازگشایی شد. /history {ticket}"); return
+        if command == "/history" and args.isdigit():
+            bot_ticket_history(conn,uid,int(args)); return
         if command == "/stats":
             bot_send(uid, bot_stats(conn)); return
         if command == "/users":
@@ -5773,8 +5985,10 @@ def bot_handle_message(conn, msg, live_data=None, report_state=None):
                 path = latest_report()
                 bot_send(uid, "داده زنده در حافظه این اجرا موجود نیست. آخرین گزارش: " + (path.name if path else "ناموجود") + "\n/report")
             return
-    if command in ("/start", "/help", "/menu"):
-        bot_welcome(conn, uid)
+    if command in ("/start", "/menu"):
+        bot_welcome(conn, uid, name=(msg.get("from") or {}).get("first_name"))
+    elif command == "/help":
+        bot_send(uid, bot_help_text(), [[{"text": "🏠 منوی اصلی", "callback_data": "p:menu:home"}]], "HTML")
     elif command in ("/symbols", "/shares"):
         bot_symbols_menu(conn, uid)
     elif command in ("/alerts", "/filters"):
@@ -5782,6 +5996,7 @@ def bot_handle_message(conn, msg, live_data=None, report_state=None):
     elif command == "/settings":
         bot_settings(conn, uid)
     elif command == "/contact":
+        if bot_is_admin(uid): bot_send(uid,"حساب مدیر برای پاسخ‌گویی است؛ برای تست تماس از حساب عضو استفاده کنید."); return
         conn.execute("UPDATE bot_users SET contact_mode=1 WHERE user_id=?", (uid,)); conn.commit()
         bot_send(uid, "✉️ پیامتان را برای مدیر ارسال کنید؛ برای لغو /cancel را بزنید.")
     elif command == "/cancel":
@@ -5789,22 +6004,36 @@ def bot_handle_message(conn, msg, live_data=None, report_state=None):
         bot_send(uid, "ارسال پیام لغو شد.", bot_home_buttons())
     elif command in ("/stop", "/pause"):
         conn.execute("UPDATE bot_users SET enabled=0 WHERE user_id=?", (uid,)); conn.commit()
-        bot_send(uid, "🔕 هشدارهای خصوصی شما غیرفعال شد. برای فعال‌سازی /resume را بفرستید.")
+        bot_send(uid, "🔕 هشدارهای خصوصی شما متوقف شد.\nهر وقت خواستید دوباره فعالش کنید.",
+                 [[{"text": "🔔 فعال‌سازی دوباره", "callback_data": "p:resume"}]])
     elif command == "/resume":
         conn.execute("UPDATE bot_users SET enabled=1 WHERE user_id=?", (uid,)); conn.commit()
-        bot_send(uid, "🔔 هشدارهای خصوصی فعال شد؛ دریافت پیام به انتخاب نماد، نوع هشدار و عضویت کانال بستگی دارد.")
+        bot_send(uid, "🔔 هشدارهای خصوصی فعال شد.\nدریافت پیام به انتخاب نماد، نوع هشدار و عضویت کانال بستگی دارد.",
+                 [[{"text": "📋 تنظیمات من", "callback_data": "p:menu:settings"}]])
     elif command == "/privacy":
-        bot_send(uid, "🔒 برای ارائه هشدار شخصی، شناسه تلگرام، انتخاب نمادها، نوع هشدار و زمان استفاده ثبت می‌شود. "
-                 "پیام‌های تماس برای مدیر ارسال می‌شوند. هشدارها را با /stop متوقف کنید.")
+        bot_send(uid, "🔒 <b>حریم خصوصی</b>\n\nبرای ارائه هشدار شخصی، شناسه تلگرام، انتخاب نمادها، نوع هشدار و زمان استفاده ثبت می‌شود. "
+                 "پیام‌های تماس برای مدیر ارسال می‌شوند.\nهشدارها را با /stop متوقف کنید.",
+                 [[{"text": "🏠 منوی اصلی", "callback_data": "p:menu:home"}]], "HTML")
     elif not command:
         row = conn.execute("SELECT contact_mode FROM bot_users WHERE user_id=?", (uid,)).fetchone()
         if row and row["contact_mode"]:
             bot_contact_send(conn, uid, msg)
         else:
-            bot_send(uid, "برای ارسال پیام به مدیر، ابتدا /contact را بزنید؛ برای تنظیمات /start را بفرستید.")
+            symbol = bot_match_symbol(text)
+            if symbol:
+                bot_toggle(conn, uid, "bot_user_symbols", "symbol", symbol)
+                now_on = bool(conn.execute("SELECT 1 FROM bot_user_symbols WHERE user_id=? AND symbol=?",
+                                           (uid, symbol)).fetchone())
+                bot_send(uid, (f"✅ <b>{html.escape(symbol)}</b> به نمادهای شما اضافه شد." if now_on
+                               else f"➖ <b>{html.escape(symbol)}</b> از نمادهای شما حذف شد."),
+                         [[{"text": "📈 نمادهای من", "callback_data": "p:menu:symbols"},
+                           {"text": "🏠 منوی اصلی", "callback_data": "p:menu:home"}]], "HTML")
+            else:
+                bot_send(uid, "🤔 متوجه نشدم.\nاز منوی زیر ادامه دهید، یا نام یک نماد را بنویسید.\n"
+                              "برای پیام به مدیر /contact را بزنید.", bot_home_buttons())
     else:
-        bot_send(uid, "دستور شناخته نشد. /start را بفرستید.")
-
+        bot_send(uid, "دستور شناخته نشد. 🙈\nاز /help فهرست دستورها را ببینید یا منوی اصلی را باز کنید.",
+                 [[{"text": "🏠 منوی اصلی", "callback_data": "p:menu:home"}]])
 
 def handle_telegram_commands(conn, live_data, offset, report_state=None):
     """Only one getUpdates reader is running; resume durable offset after restarts."""
@@ -5812,7 +6041,12 @@ def handle_telegram_commands(conn, live_data, offset, report_state=None):
     for update in updates:
         try:
             if update.get("callback_query"):
-                bot_callback(conn, update["callback_query"])
+                cb = update["callback_query"]
+                cid = str(cb.get("id") or "")
+                if not cid or not conn.execute("SELECT 1 FROM bot_callbacks_v4 WHERE callback_id=?",(cid,)).fetchone():
+                    bot_callback(conn, cb)
+                    if cid:
+                        conn.execute("INSERT OR IGNORE INTO bot_callbacks_v4 VALUES(?,?)",(cid,time.time())); conn.commit()
             else:
                 msg = update.get("message") or {}
                 if msg:
@@ -5822,6 +6056,7 @@ def handle_telegram_commands(conn, live_data, offset, report_state=None):
             break
         offset = int(update.get("update_id", 0)) + 1
         meta_set(conn, "personal_bot_update_offset", offset)
+        if SERVICE_STOP.is_set(): break
     return offset, live_data
 
 
@@ -5846,7 +6081,7 @@ def bot_receipt_categories(text, report):
         categories.append("bearish")
     if "حجم" in headline and ("غیرعادی" in headline or "قابل‌توجه" in headline):
         categories.append("volume")
-    return categories
+    return sorted(set(categories) | set(report.get("categories", ())) & set(BOT_ALERT_CATEGORIES))
 
 
 def bot_expand_channel_receipts(conn):
@@ -5868,25 +6103,24 @@ def bot_expand_channel_receipts(conn):
         try:
             report = json.loads(row["payload"])
             categories = bot_receipt_categories(row["text"], report)
-            if categories and (time.time()-row["created"] < PERSONAL_ALERT_MAX_AGE_SECONDS or
-                               report.get("kind") == "eod"):
-                first = html.unescape(re.sub(r"<[^>]*>", "", row["text"].split("\n", 1)[0]))
+            if categories and time.time()-row["created"] < PERSONAL_ALERT_MAX_AGE_SECONDS:
+                first = html.unescape(re.sub(r"<[^>]*>", "", row["text"].split("<blockquote", 1)[0].split("┈┈",1)[0])).strip()[:2400]
                 text = (f"🔔 هشدار اختصاصی {symbol_tag(row['symbol'])}\n{first}\n\n"
                         "📡 جزئیات کامل این هشدار در کانال نبض تابلو:\n"
                         + (f"https://t.me/{TELEGRAM_CHANNEL_USERNAME}" if TELEGRAM_CHANNEL_USERNAME
                            else "کانال نبض تابلو"))
                 placeholders = ",".join("?" for _ in categories)
-                recipients = conn.execute(f"""SELECT DISTINCT u.user_id FROM bot_users u
+                recipients = conn.execute(f"""SELECT u.user_id, MIN(c.category) AS matched_category FROM bot_users u
                     JOIN bot_user_symbols s ON s.user_id=u.user_id
                     JOIN bot_user_categories c ON c.user_id=u.user_id
                     WHERE u.enabled=1 AND u.blocked=0 AND u.created_at<=?
-                      AND s.symbol=? AND c.category IN ({placeholders})""",
+                      AND s.symbol=? AND c.category IN ({placeholders}) GROUP BY u.user_id""",
                     (row["created"],row["symbol"],*categories)).fetchall()
                 for recipient in recipients:
                     conn.execute("""INSERT OR IGNORE INTO bot_personal_outbox
                         (user_id,report_id,symbol,category,text,created_at) VALUES(?,?,?,?,?,?)""",
                         (recipient["user_id"],row["report_id"],row["symbol"],
-                         categories[0],text,row["created"]))
+                         recipient["matched_category"],text,row["created"]))
                     added += 1
             meta_set(conn, key, row["rowid"])
         except Exception as exc:
@@ -5913,7 +6147,15 @@ def bot_deliver_personal_queue(conn):
             (row["daily_limit"] >= 0 and sent_today >= row["daily_limit"])):
         conn.execute("DELETE FROM bot_personal_outbox WHERE id=?", (row["id"],)); conn.commit()
         return True
+    receipt = conn.execute("SELECT text,payload FROM market_alert_receipts WHERE target=? AND report_id=?",
+                           (TELEGRAM_CHANNEL_ID,row["report_id"])).fetchone()
+    categories = bot_receipt_categories(receipt["text"], json.loads(receipt["payload"])) if receipt else [row["category"]]
+    if receipt and (not conn.execute("SELECT 1 FROM bot_user_symbols WHERE user_id=? AND symbol=?", (uid,row["symbol"])).fetchone()
+            or not set(categories).intersection(r[0] for r in conn.execute("SELECT category FROM bot_user_categories WHERE user_id=?", (uid,)))):
+        conn.execute("DELETE FROM bot_personal_outbox WHERE id=?", (row["id"],)); conn.commit(); return True
     member = bot_channel_membership(conn, uid)
+    if member is None:
+        conn.execute("UPDATE bot_personal_outbox SET retry_after=? WHERE id=?", (now+60,row["id"])); conn.commit(); return True
     if member is not True:
         # No unverified alerts; user can subscribe again after joining the channel.
         conn.execute("DELETE FROM bot_personal_outbox WHERE id=?", (row["id"],)); conn.commit()
@@ -5982,6 +6224,14 @@ def bot_launch_workers(stop_event, runtime):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print("Personal bot inactive: set TELEGRAM_BOT_TOKEN and numeric TELEGRAM_CHAT_ID")
         return []
+    conn = connect_db()
+    try:
+        if meta_get(conn, "personal_channel_cursor_v1") is None:
+            meta_set(conn, "personal_channel_cursor_v1", conn.execute(
+                "SELECT COALESCE(MAX(rowid),0) FROM market_alert_receipts WHERE target=?",
+                (TELEGRAM_CHANNEL_ID,)).fetchone()[0])
+    finally: conn.close()
+    bot_set_commands()
     threads = [threading.Thread(target=bot_poll_worker, args=(stop_event,runtime), daemon=True,
                                 name="nabz-private-commands"),
                threading.Thread(target=bot_personal_delivery_worker, args=(stop_event,), daemon=True,
@@ -5993,7 +6243,7 @@ def bot_launch_workers(stop_event, runtime):
 
 
 def bot_offhours_service():
-    """Keep the *same bot* responsive after close and on holidays, without market calls."""
+    """Keep the same bot responsive after close without market calls."""
     conn = connect_db()
     stop = threading.Event()
     runtime = {"live_data": [], "report_state": {}}
@@ -6113,6 +6363,7 @@ def collector_main(shared_runtime=None):
                 fallback = report_state.get("path")
             final_path = fallback if fallback and Path(fallback).exists() else None
 
+        if SERVICE_STOP.is_set(): return
         deliver_end_of_day_reports(
             conn, final_live, report_path=final_path, report_complete=report_complete
         )
@@ -6166,6 +6417,8 @@ def persistent_service():
         try:
             while not SERVICE_STOP.is_set():
                 now = tehran_now(); day = now.strftime("%Y%m%d"); clock = hhmmss(now)
+                if now.weekday() in (3,4) or not 73000 <= clock < 220000:
+                    break
                 trading = now.weekday() not in (3,4) and day not in os.getenv("NABZ_MARKET_HOLIDAYS", "").split(",")
                 if trading and MARKET_START_HHMMSS <= clock <= MARKET_END_HHMMSS and meta_get(conn,"v4_market_finished") != day and (market is None or not market.is_alive()):
                     market = threading.Thread(target=collector_main,args=(runtime,),name="nabz-market")
