@@ -150,7 +150,7 @@ PERSONAL_ALERT_MAX_AGE_SECONDS = max(60, int(os.getenv("PERSONAL_ALERT_MAX_AGE_S
 SNAPSHOT_SECONDS = max(15, int(os.getenv("SNAPSHOT_SECONDS", "30")))
 HEAVY_REFRESH_SECONDS = max(60, int(os.getenv("HEAVY_REFRESH_SECONDS", "300")))
 EXPORT_HISTORY_SHEETS = os.getenv("TSETMC_EXPORT_HISTORY", "0") == "1"
-COLLECTOR_VERSION = "2026-11-28.4-v4-github-abad"
+COLLECTOR_VERSION = "2026-11-28.5-v4-github-abad-myket"
 ADMIN_INBOX_ID = os.getenv("TELEGRAM_ADMIN_INBOX_ID", "").strip()
 REPORT_DIR_OVERRIDE = os.getenv("NABZ_DATA_DIR", "").strip()
 REQUIRE_EXISTING_DB = os.getenv("NABZ_REQUIRE_EXISTING_DB", "0") == "1"
@@ -257,6 +257,7 @@ SYMBOLS = [
     "ثامید",
     "خزامیا",
     "آباد",
+    "مایکت",
 ]
 
 # Market indices are collected separately from stocks on every run.
@@ -2908,6 +2909,22 @@ def find_symbol_online(symbol):
         if fa_normalize(x.get("lVal18AFC")) == norm
         and str(x.get("insCode", "")).isdigit()
     ]
+
+    # Myket is a newly listed ordinary equity. Never fall back to a fuzzy
+    # search result (e.g. a right, derivative or another company).
+    if norm == fa_normalize("مایکت"):
+        expected = "IRO5MYKT0001"
+        matching = []
+        for x in exact:
+            instrument_ids = [str(x.get(k) or "").strip().upper()
+                              for k in ("instrumentID", "instrumentId", "cIsin", "isin", "ISIN")]
+            instrument_ids = [v for v in instrument_ids if len(v) == 12 and v.startswith("IR")]
+            if not instrument_ids or expected in instrument_ids:
+                matching.append(x)
+        codes = {str(x["insCode"]) for x in matching}
+        if len(codes) != 1:
+            raise RuntimeError("No unique exact ordinary MYKT symbol; refusing ambiguous InsCode")
+        return codes.pop()
 
     choices = exact or [
         x for x in rows
