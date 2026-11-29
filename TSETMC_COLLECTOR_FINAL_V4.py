@@ -150,7 +150,7 @@ PERSONAL_ALERT_MAX_AGE_SECONDS = max(60, int(os.getenv("PERSONAL_ALERT_MAX_AGE_S
 SNAPSHOT_SECONDS = max(15, int(os.getenv("SNAPSHOT_SECONDS", "30")))
 HEAVY_REFRESH_SECONDS = max(60, int(os.getenv("HEAVY_REFRESH_SECONDS", "300")))
 EXPORT_HISTORY_SHEETS = os.getenv("TSETMC_EXPORT_HISTORY", "0") == "1"
-COLLECTOR_VERSION = "2026-11-28.6-v4-github-ui"
+COLLECTOR_VERSION = "2026-11-29.3-v4-github-cumulative-history"
 ADMIN_INBOX_ID = os.getenv("TELEGRAM_ADMIN_INBOX_ID", "").strip()
 REPORT_DIR_OVERRIDE = os.getenv("NABZ_DATA_DIR", "").strip()
 REQUIRE_EXISTING_DB = os.getenv("NABZ_REQUIRE_EXISTING_DB", "0") == "1"
@@ -258,6 +258,8 @@ SYMBOLS = [
     "خزامیا",
     "آباد",
     "مایکت",
+    "کاما",
+    "ثباغ",
 ]
 
 # Market indices are collected separately from stocks on every run.
@@ -273,6 +275,15 @@ INDEX_TARGETS = {
         "fallback_codes": ("67130298613737946",),
     },
 }
+# Verified ordinary-equity codes, from the saved official InstrumentInfo JSON.
+FIXED_INSCODES = {'فاراک': '20865316761157979', 'لابسا': '63363116407864462', 'پتایر': '41935584690956944', 'وسدید': '41713045190742691', 'دروز': '40262275031537922', 'غشان': '31791737198597563', 'کاوه': '60350996279289099', 'ثامید': '18568733593280948', 'آباد': '59612098290740355', 'مایکت': '23163370927660164', 'خزامیا': '2589887561569709', 'کاما': '4942127026063388', 'ثباغ': '68909035712962732'}
+# Ordinary-share instrumentID (not cIsin, which can end in a different digit).
+# Resolve numeric InsCode via TSETMC and verify the exact ordinary-share ID before use.
+STRICT_INSTRUMENT_IDS = {"کاما": "IRO1BAMA0001", "ثباغ": "IRO3BGHZ0001"}
+# Short-history exception only for a known recent listing, not missing old data.
+SHORT_HISTORY_SYMBOLS = {"مایکت"}
+SHORT_HISTORY_MIN_SESSIONS = 10
+
 INDEX_HISTORY_CACHE_MINUTES = 30
 INDEX_CONTEXT_DAYS = 260
 
@@ -813,6 +824,7 @@ def connect_db():
     conn.execute("""CREATE TABLE IF NOT EXISTS bot_callbacks_v4 (
         callback_id TEXT PRIMARY KEY, created REAL NOT NULL)""")
     conn.commit()
+    history_schema(conn)
     return conn
 
 
@@ -889,7 +901,12 @@ def get_daily_rows(conn, symbol):
         ORDER BY date
     """, (symbol,)).fetchall()
 
-    return [dict(r) for r in rows]
+    fixed = FIXED_INSCODES.get(symbol)
+    if symbol in STRICT_INSTRUMENT_IDS:
+        fixed = FIXED_INSCODES.get(symbol) or meta_get(conn, f"inscode:{symbol}")
+        if not fixed or meta_get(conn, f"verified_ordinary:{symbol}") != f"{STRICT_INSTRUMENT_IDS[symbol]}:{fixed}":
+            return []
+    return [dict(r) for r in rows if not fixed or str(r["inscode"]) == fixed]
 
 
 def get_last_daily_row(conn, symbol):
@@ -1668,7 +1685,9 @@ def format_trade_window_alert(conn, live, reference, captured_at, title, extra="
                                                      to_int(current.get("dEven"), 0))
         if average:
             digits = str(sessions).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
-            line += f"؛ {alert_ltr(f'{day_volume/average:.2f}')} برابر میانگین{digits}روزه"
+            line += f"؛ {alert_ltr(f'{day_volume/average:.2f}')} برابر میانگین {digits} جلسه"
+            if sessions < 20:
+                line += " (سابقه محدود)"
         daily.append(line)
         sections.append("\n".join(daily))
     if extra:
@@ -1858,10 +1877,14 @@ def alert_threshold_shares(conn, symbol, fraction=None, date_value=None):
     return max(float(ALERT_MIN_SHARES), (average or 0)*fraction)
 
 
+def alert_history_sufficient(symbol, sessions):
+    return sessions >= (SHORT_HISTORY_MIN_SESSIONS if symbol in SHORT_HISTORY_SYMBOLS else 20)
+
+
 def material_volume_burst(conn, symbol, day, volume, daily_volume):
-    """Validate the volume-only headline; no short/missing history fallback."""
+    """Validate volume headlines; explicitly allow verified recent listings with >=10 sessions."""
     avg, sessions = previous_volume_average(conn, symbol, day, sessions=20)
-    if sessions < 20 or not avg or avg <= 0 or daily_volume <= 0:
+    if not alert_history_sufficient(symbol, sessions) or not avg or avg <= 0 or daily_volume <= 0:
         return False
     if not math.isfinite(volume) or volume <= 0:
         return False
@@ -1901,9 +1924,13 @@ def real_flow_signal(change, price, threshold):
     for key, side in (("buy", "خرید"), ("sell", "فروش")):
         volume = change[f"real_{key}_volume"]
         count = change[f"real_{key}_count"]
-        if volume < threshold or count > CONCENTRATED_MAX_NEW_PEOPLE or price <= 0:
+        if volume <= 0 or count > CONCENTRATED_MAX_NEW_PEOPLE or price <= 0:
             continue
         value = estimate_trade_value_toman(volume, price)
+        # A genuinely high cash amount must not be suppressed by a share-count floor.
+        # Keep the original concentration and ClientType validation requirements.
+        if volume < threshold and value <= REAL_FLOW_HEAVY_TOMAN:
+            continue
         if value > REAL_FLOW_HEAVY_TOMAN:
             candidates.append((2, side, "سنگین"))
         elif value >= REAL_FLOW_NOTICE_TOMAN:
@@ -2063,7 +2090,7 @@ def validated_bearish_price_move(conn, symbol, day, reference, observation,
     # A complete previous-20-session volume history prevents missing-data
     # baselines from classifying tiny transactions as exceptional.
     avg20, sessions = previous_volume_average(conn, symbol, day, sessions=20)
-    if sessions < 20 or not avg20 or avg20 <= 0:
+    if not alert_history_sufficient(symbol, sessions) or not avg20 or avg20 <= 0:
         return None
     min_shares = max(BEARISH_MIN_INTERVAL_SHARES,
                      avg20 * BEARISH_MIN_VOLUME_AVG20_FRACTION,
@@ -2402,14 +2429,14 @@ def _preopen_order_stats(book, side):
 def exceptional_preopen_alert(conn, symbol, day, clock, book, previous_book):
     """One selective preopen signal; never label orders as actual buyer power.
 
-    A signal needs 20 prior *trading* sessions, a large visible order value,
+    A signal needs 20 prior trading sessions (10 for a verified recent listing), a large visible order value,
     and either newly dominant demand/supply or a material 40% book-side change.
     No alert is generated for an unchanged ordinary preopen book.
     """
     if not is_preopen(clock) or not book:
         return None
     average, sessions = previous_volume_average(conn, symbol, day, sessions=20)
-    if sessions < 20 or not average or average <= 0:
+    if not alert_history_sufficient(symbol, sessions) or not average or average <= 0:
         return None
     minimum_total = max(PREOPEN_MIN_SHARES, average * PREOPEN_MIN_AVG20_FRACTION)
     minimum_delta = max(PREOPEN_MIN_SHARES, average * PREOPEN_CHANGE_AVG20_FRACTION)
@@ -2420,13 +2447,19 @@ def exceptional_preopen_alert(conn, symbol, day, clock, book, previous_book):
         other = "sell" if side == "buy" else "buy"
         current = now[side]
         prior = before[side]
-        if current["shares"] < minimum_total or current["value_toman"] < PREOPEN_MIN_VALUE_TOMAN:
+        # Scale only the absolute share floor by price, not the relative-volume test.
+        if current["price"] <= 0:
+            continue
+        side_floor = min(PREOPEN_MIN_SHARES, PREOPEN_MIN_VALUE_TOMAN * 10 / current["price"])
+        side_min_total = max(side_floor, average * PREOPEN_MIN_AVG20_FRACTION)
+        side_min_delta = max(side_floor, average * PREOPEN_CHANGE_AVG20_FRACTION)
+        if current["shares"] < side_min_total or current["value_toman"] < PREOPEN_MIN_VALUE_TOMAN:
             continue
         dominance = current["shares"] >= PREOPEN_IMBALANCE_RATIO * max(1.0, now[other]["shares"])
         prev_dominance = prior["shares"] >= PREOPEN_IMBALANCE_RATIO * max(1.0, before[other]["shares"])
         newly_dominant = dominance and (not previous_book or not prev_dominance)
         delta = current["shares"] - prior["shares"]
-        delta_significant = (bool(previous_book) and abs(delta) >= minimum_delta
+        delta_significant = (bool(previous_book) and abs(delta) >= side_min_delta
                              and abs(delta) >= (PREOPEN_CHANGE_PCT/100.0) * max(1.0, prior["shares"])
                              and abs(delta) * (current["value_toman"] / current["shares"])
                              >= PREOPEN_MIN_VALUE_TOMAN)
@@ -2451,10 +2484,12 @@ def exceptional_preopen_alert(conn, symbol, day, clock, book, previous_book):
         "ارزش سفارش‌های قابل‌مشاهده: " + alert_money(current["value_toman"]),
         f"نسبت حجم سفارش‌های {direction} به سمت مقابل: " + ratio_text,
     ]
-    if previous_book and abs(delta) >= minimum_delta:
+    if previous_book and abs(delta) >= max(min(PREOPEN_MIN_SHARES, PREOPEN_MIN_VALUE_TOMAN * 10 / current["price"]), average * PREOPEN_CHANGE_AVG20_FRACTION):
         lines.append("تغییر حجم سفارش‌ها نسبت به نمونه قبل: " +
                      alert_rtl_change(book_shares(before[side]["shares"]),
                                       book_shares(current["shares"])))
+    if sessions < 20:
+        lines.append(f"مبنای مقایسه: {sessions} جلسه معاملاتی؛ سابقه محدود")
     lines.append("قدرت خریدار حقیقی پیش از معامله قابل محاسبه نیست.")
     return format_market_alert(title + " — پیش‌گشایش", symbol, clock, ["\n".join(lines)])
 
@@ -2511,6 +2546,8 @@ def detect_fast_alerts(conn, live, captured_at):
             flow_candidates.append(dict(reference=flow_ref, title=flow_title, kind="real", threshold=threshold))
         legal_net = change["legal_buy_volume"] - change["legal_sell_volume"]
         legal_threshold = alert_threshold_shares(conn, symbol, LEGAL_FLOW_DAILY_VOLUME_FRACTION, date_value)
+        if last_price > 0:
+            legal_threshold = min(legal_threshold, REAL_FLOW_HEAVY_TOMAN * 10 / last_price)
         if abs(legal_net) >= legal_threshold:
             side = "buy" if legal_net > 0 else "sell"
             if alert_allowed(conn, f"{symbol}:legalflow:{side}", LEGAL_FLOW_COOLDOWN_SECONDS):
@@ -2900,9 +2937,8 @@ def import_v4_history(conn, baseline):
 
 
 def find_symbol_online(symbol):
-    # Confirmed by ABAD_INSTRUMENT.json (2026-11-28), ordinary equity.
-    if symbol == "آباد":
-        return "59612098290740355"
+    if symbol in FIXED_INSCODES:
+        return FIXED_INSCODES[symbol]
     encoded = requests.utils.quote(symbol, safe="")
 
     p = api_get(
@@ -2921,21 +2957,21 @@ def find_symbol_online(symbol):
         and str(x.get("insCode", "")).isdigit()
     ]
 
-    # Myket is a newly listed ordinary equity. Never fall back to a fuzzy
-    # search result (e.g. a right, derivative or another company).
-    if norm == fa_normalize("مایکت"):
-        expected = "IRO5MYKT0001"
-        matching = []
-        for x in exact:
-            instrument_ids = [str(x.get(k) or "").strip().upper()
-                              for k in ("instrumentID", "instrumentId", "cIsin", "isin", "ISIN")]
-            instrument_ids = [v for v in instrument_ids if len(v) == 12 and v.startswith("IR")]
-            if not instrument_ids or expected in instrument_ids:
-                matching.append(x)
-        codes = {str(x["insCode"]) for x in matching}
-        if len(codes) != 1:
-            raise RuntimeError("No unique exact ordinary MYKT symbol; refusing ambiguous InsCode")
-        return codes.pop()
+    if symbol in STRICT_INSTRUMENT_IDS:
+        expected = STRICT_INSTRUMENT_IDS[symbol]
+        verified = set()
+        for candidate in exact:
+            code = str(candidate["insCode"])
+            payload = api_get(f"Instrument/GetInstrumentInfo/{code}", symbol,
+                              "VerifyOrdinaryShare", allow_fail=False)
+            info = unwrap_dict(payload, ("instrumentInfo",))
+            if (str(info.get("insCode", "")) == code
+                    and fa_normalize(info.get("lVal18AFC")) == norm
+                    and str(info.get("instrumentID", "")).strip().upper() == expected):
+                verified.add(code)
+        if len(verified) != 1:
+            raise RuntimeError(f"{symbol}: ordinary share {expected} not uniquely verified ({len(verified)} matches)")
+        return verified.pop()
 
     choices = exact or [
         x for x in rows
@@ -2953,16 +2989,38 @@ def find_symbol_online(symbol):
     return str(choices[0]["insCode"])
 
 
+def resolve_inscode(conn, symbol):
+    """Correct stale cached IDs as well as fresh lookups; never delete history."""
+    cached = meta_get(conn, f"inscode:{symbol}")
+    if symbol in FIXED_INSCODES:
+        code = FIXED_INSCODES[symbol]
+        if symbol in STRICT_INSTRUMENT_IDS and meta_get(conn, f"verified_ordinary:{symbol}") != f"{STRICT_INSTRUMENT_IDS[symbol]}:{code}":
+            meta_set(conn, f"verified_ordinary:{symbol}", f"{STRICT_INSTRUMENT_IDS[symbol]}:{code}")
+    elif symbol in STRICT_INSTRUMENT_IDS:
+        key = f"verified_ordinary:{symbol}"
+        expected = STRICT_INSTRUMENT_IDS[symbol]
+        if cached and str(cached).isdigit() and meta_get(conn, key) == f"{expected}:{cached}":
+            code = cached
+        else:
+            code = find_symbol_online(symbol)
+            meta_set(conn, key, f"{expected}:{code}")
+    else:
+        code = FIXED_INSCODES.get(symbol) or cached or find_symbol_online(symbol)
+    if not str(code).isdigit():
+        raise RuntimeError(f"Invalid InsCode for {symbol}")
+    if cached != code:
+        meta_set(conn, f"inscode:{symbol}", code)
+        print(f"Instrument resolved: {symbol} -> {code}")
+    return code
+
+
 def bootstrap_history_from_api(conn):
     print("No V4 workbook found.")
     print("Running ONE-TIME full-history bootstrap from TSETMC...")
 
     for symbol in SYMBOLS:
         print(f"  {symbol}")
-        inscode = meta_get(conn, f"inscode:{symbol}")
-        if not inscode:
-            inscode = find_symbol_online(symbol)
-            meta_set(conn, f"inscode:{symbol}", inscode)
+        inscode = resolve_inscode(conn, symbol)
 
         p = api_get(
             f"ClosingPrice/GetClosingPriceDailyList/{inscode}/0",
@@ -3006,15 +3064,17 @@ def backfill_missing_symbol_histories(conn, required_sessions=200):
             (symbol, today),
         ).fetchone()
         before = int(stat["n"] or 0)
-        if before >= required_sessions:
+        cached = meta_get(conn, f"inscode:{symbol}")
+        strict_ok = (symbol not in STRICT_INSTRUMENT_IDS or
+                     (cached and meta_get(conn, f"verified_ordinary:{symbol}") ==
+                      f"{STRICT_INSTRUMENT_IDS[symbol]}:{cached}"))
+        if before >= required_sessions and strict_ok and (symbol not in FIXED_INSCODES or
+                cached == FIXED_INSCODES[symbol]):
             continue
 
         print(f"  HISTORY BACKFILL needed: {symbol} ({before} existing trading days)")
         try:
-            inscode = meta_get(conn, f"inscode:{symbol}") or find_symbol_online(symbol)
-            if not str(inscode).isdigit():
-                raise RuntimeError("Invalid insCode")
-            meta_set(conn, f"inscode:{symbol}", inscode)
+            inscode = resolve_inscode(conn, symbol)
 
             payload = api_get(
                 f"ClosingPrice/GetClosingPriceDailyList/{inscode}/0",
@@ -3087,6 +3147,266 @@ def ensure_bootstrap(conn):
 # ============================================================
 # TECHNICAL CALCULATIONS
 # ============================================================
+
+# ============================================================
+# CUMULATIVE HISTORY: fixed project baselines, daily reconciliation
+# ============================================================
+HISTORY_START = {s: 20261112 for s in SYMBOLS}
+HISTORY_START.update({s: 20261128 for s in ('آباد','مایکت','خزامیا')})
+HISTORY_START.update({s: 20261129 for s in ('کاما','ثباغ')})
+HISTORY_VALUE_FIELDS = ('buy_I_Value','sell_I_Value','buy_N_Value','sell_N_Value')
+
+
+def history_schema(conn):
+    conn.execute('''CREATE TABLE IF NOT EXISTS project_history_records (
+        symbol TEXT NOT NULL, kind TEXT NOT NULL, day INTEGER NOT NULL,
+        payload TEXT NOT NULL, PRIMARY KEY(symbol,kind,day))''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS project_history_sync (
+        symbol TEXT NOT NULL, kind TEXT NOT NULL, checked_day INTEGER NOT NULL,
+        status TEXT NOT NULL, detail TEXT NOT NULL, PRIMARY KEY(symbol,kind))''')
+    conn.commit()
+
+
+def history_put(conn, symbol, kind, day, row):
+    conn.execute('''INSERT INTO project_history_records VALUES(?,?,?,?)
+        ON CONFLICT(symbol,kind,day) DO UPDATE SET payload=excluded.payload''',
+        (symbol,kind,day,json.dumps(row,ensure_ascii=False,allow_nan=False)))
+
+
+def history_get(conn, symbol, kind, day=None):
+    q='SELECT day,payload FROM project_history_records WHERE symbol=? AND kind=?'
+    args=[symbol,kind]
+    if day is not None:
+        q+=' AND day=?'; args.append(day)
+    return [(r['day'],json.loads(r['payload'])) for r in conn.execute(q+' ORDER BY day',args)]
+
+
+def history_list(payload,key):
+    rows=payload if isinstance(payload,list) else payload.get(key) if isinstance(payload,dict) else None
+    if not isinstance(rows,list) or any(not isinstance(r,dict) for r in rows):
+        raise ValueError('Invalid response: '+key)
+    return rows
+
+
+def history_number(value):
+    try:
+        n=float(value)
+        return n if math.isfinite(n) and n>=0 else None
+    except (ValueError,TypeError):
+        return None
+
+
+def history_day(row,key):
+    day=to_int(row.get(key),0)
+    try: datetime.strptime(str(day),'%Y%m%d')
+    except ValueError: return 0
+    return day
+
+
+def history_client_row(raw, source, price=None):
+    fields={k:history_number(next((raw[x] for x in keys if raw.get(x) is not None),None)) for k,keys in CLIENT_FIELDS.items()}
+    if any(v is None or v!=int(v) for v in fields.values()): return None
+    rb,rs,lb,ls=[fields[k] for k in ('real_buy_volume','real_sell_volume','legal_buy_volume','legal_sell_volume')]
+    if rb+lb != rs+ls or rb+lb<=0: return None
+    counts=[fields[k] for k in ('real_buy_count','real_sell_count','legal_buy_count','legal_sell_count')]
+    if any(v>0 and c<=0 for v,c in zip((rb,rs,lb,ls),counts)): return None
+    vals={k:history_number(raw.get(k)) for k in HISTORY_VALUE_FIELDS}
+    for k,v in zip(HISTORY_VALUE_FIELDS,(rb,rs,lb,ls)):
+        if vals[k] is not None and ((v>0 and vals[k]<=0) or (v==0 and vals[k]!=0)): vals[k]=None
+    exact=vals['buy_I_Value'] is not None and vals['sell_I_Value'] is not None
+    bv,sv=vals['buy_I_Value'],vals['sell_I_Value']
+    bp=real_buyer_power(rb,rs,counts[0],counts[1])
+    return dict(**fields,**vals,ClassifiedVolume=rb+lb,Source=source,
+                ValueBasis='REPORTED_IRR' if exact else ('ESTIMATED_LAST_PRICE' if price and price>0 else 'UNKNOWN'),
+                RealNetVolume=rb-rs, RealNetValue_Toman=(bv-sv)/10 if exact else ((rb-rs)*price/10 if price and price>0 else None),
+                AvgRealBuy_Toman=safe_div(bv/10 if bv is not None else rb*price/10 if price and price>0 else None,counts[0]),
+                AvgRealSell_Toman=safe_div(sv/10 if sv is not None else rs*price/10 if price and price>0 else None,counts[1]),
+                BuyerPower=bp)
+
+
+def history_status_set(conn,symbol,kind,day,status,detail):
+    conn.execute('INSERT OR REPLACE INTO project_history_sync VALUES(?,?,?,?,?)',
+                 (symbol,kind,day,status,json.dumps(detail,ensure_ascii=False)))
+    conn.commit()
+
+
+def project_adjusted_chart(code):
+    url=f'https://members.tsetmc.com/tsev2/chart/data/Financial.aspx?i={code}&t=ph&a=1'
+    last=None
+    for attempt in range(2):
+        if SERVICE_STOP.is_set(): raise RuntimeError('Service stopping')
+        try:
+            response=tsetmc_session().get(url,headers={'Accept':'*/*'},timeout=REQUEST_TIMEOUT)
+            response.raise_for_status()
+            rows=[]; seen=set()
+            for line in re.split(r'[;\r\n]+',response.text.lstrip('\ufeff').strip()):
+                if not line.strip(): continue
+                parts=[x.strip() for x in line.split(',')]
+                if len(parts)!=7: raise ValueError('Unexpected chart row')
+                day=history_day({'day':parts[0]},'day')
+                nums=[history_number(x) for x in parts[1:]]
+                if not day or day in seen or any(x is None for x in nums): raise ValueError('Invalid chart row')
+                seen.add(day)
+                rows.append(dict(zip(('dEven','AdjHigh','AdjLow','AdjOpen','AdjLast','ChartVolume','AdjClose'),[day]+nums)))
+            if not rows: raise ValueError('Empty adjusted chart')
+            return rows
+        except Exception as exc:
+            last=exc; rotate_proxy()
+    raise RuntimeError(str(last))
+
+
+def sync_project_history(conn, stop_event=None):
+    """Once per day per endpoint; only previous sessions, never overwrite live today.
+    The API returns whole history; filter locally. Failed endpoints remain retryable.
+    """
+    today=int(tehran_now().strftime('%Y%m%d'))
+    for symbol in SYMBOLS:
+        if SERVICE_STOP.is_set() or (stop_event and stop_event.is_set()): return
+        try: code=resolve_inscode(conn,symbol)
+        except Exception as exc:
+            history_status_set(conn,symbol,'raw',today,'FAILED',{'error':str(exc)}); continue
+        start=HISTORY_START[symbol]
+        for kind,path,key,datekey in (
+            ('raw',f'ClosingPrice/GetClosingPriceDailyList/{code}/0','closingPriceDaily','dEven'),
+            ('client',f'ClientType/GetClientTypeHistory/{code}','clientType','recDate'),
+            ('adjust',f'ClosingPrice/GetPriceAdjustList/{code}','priceAdjust','dEven'),
+            ('shares',f'Instrument/GetInstrumentShareChange/{code}','instrumentShareChange','dEven'),
+            ('chart',None,None,'dEven')):
+            if SERVICE_STOP.is_set() or (stop_event and stop_event.is_set()): return
+            checked=conn.execute('SELECT * FROM project_history_sync WHERE symbol=? AND kind=?',(symbol,kind)).fetchone()
+            if checked and checked['checked_day']==today and checked['status']=='OK': continue
+            try:
+                rows=project_adjusted_chart(code) if kind=='chart' else history_list(api_get(path,symbol,'ProjectHistory_'+kind,allow_fail=False),key)
+                anchor=max((history_day(r,datekey) for r in rows if history_day(r,datekey)<start),default=0) if kind=='chart' else 0
+                if kind in ('raw','client') and not rows: raise ValueError('Empty history')
+                dates=set(); invalid=0; accepted=0
+                # New instruments (including short histories) are seeded in the same pass.
+                existing=conn.execute('SELECT COUNT(*) FROM daily WHERE symbol=? AND inscode=? AND volume>0 AND date<?',(symbol,code,start)).fetchone()[0]
+                seed_full=existing<200
+                with conn:
+                    for row in rows:
+                        day=history_day(row,datekey)
+                        rowcode=row.get('insCode')
+                        if not day or (rowcode not in (None,'') and str(rowcode)!=str(code)):
+                            invalid+=1; continue
+                        if day>=today: continue
+                        dates.add(day)
+                        if kind=='raw':
+                            vol=history_number(row.get('qTotTran5J')); close=history_number(row.get('pClosing'))
+                            if vol is None or close is None or (vol>0 and close<=0): invalid+=1; continue
+                            if day>=start:
+                                history_put(conn,symbol,'session',day,{'Traded':vol>0,'InsCode':code,'OfficialVolume':vol})
+                            # Preserve no-trade days as coverage only, not technical bars.
+                            if vol<=0 or not (seed_full or day>=start): continue
+                            values=[history_number(row.get(k)) for k in ('priceMin','priceMax','priceYesterday','priceFirst','pClosing','pDrCotVal','zTotTran','qTotTran5J','qTotCap')]
+                            if any(v is None for v in values): invalid+=1; continue
+                            conn.execute('''INSERT INTO daily VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1)
+                                ON CONFLICT(symbol,date) DO UPDATE SET inscode=excluded.inscode,heven=excluded.heven,
+                                price_min=excluded.price_min,price_max=excluded.price_max,price_yesterday=excluded.price_yesterday,
+                                price_first=excluded.price_first,pclosing=excluded.pclosing,last_price=excluded.last_price,
+                                trades=excluded.trades,volume=excluded.volume,value_rial=excluded.value_rial,finalized=1''',
+                                (symbol,day,str(code),to_int(row.get('hEven'),0),*values))
+                            accepted+=1
+                        elif kind=='client':
+                            if day<start: continue
+                            price_row=conn.execute('SELECT last_price FROM daily WHERE symbol=? AND date=? AND inscode=?',(symbol,day,code)).fetchone()
+                            rec=history_client_row(row,'OFFICIAL_HISTORY',price_row[0] if price_row else None)
+                            if rec is None: invalid+=1; continue
+                            history_put(conn,symbol,kind,day,dict(rec,InsCode=code)); accepted+=1
+                        elif kind=='chart':
+                            if day>=start or day==anchor:
+                                history_put(conn,symbol,kind,day,dict(row,InsCode=code)); accepted+=1
+                        else:
+                            # All event anchors are small and useful when rebasing the old source.
+                            old=history_get(conn,symbol,kind,day)
+                            entries=old[0][1].get('Events',[]) if old else []
+                            if row not in entries: entries.append(row)
+                            history_put(conn,symbol,kind,day,{'Events':entries,'InsCode':code}); accepted+=1
+                            if kind=='shares':
+                                a=history_number(row.get('numberOfShareOld')); b=history_number(row.get('numberOfShareNew'))
+                                if a and b: conn.execute('INSERT OR IGNORE INTO instrument_share_changes VALUES(?,?,?,?)',(code,day,a,b))
+                if kind in ('raw','client') and not dates: raise ValueError('No valid previous dates')
+                # Do not claim exchange-calendar completeness: compare against returned sessions.
+                expected={d for d,r in history_get(conn,symbol,'session') if r['Traded'] and d<today}
+                if kind=='raw': actual={r['date'] for r in get_daily_rows(conn,symbol) if r['volume']>0}
+                elif kind=='client': actual={d for d,r in history_get(conn,symbol,'client') if r.get('Source')=='OFFICIAL_HISTORY' and r.get('InsCode')==code}
+                elif kind=='chart': actual={d for d,r in history_get(conn,symbol,'chart') if r.get('InsCode')==code}
+                else: expected=set(); actual=set()
+                missing=sorted(expected-actual)
+                if kind=='raw':
+                    missing=sorted(set(missing)|{r['date'] for r in get_daily_rows(conn,symbol) if start<=r['date']<today and r['date'] not in dates})
+                detail=dict(source_rows=len(rows),accepted=accepted,invalid=invalid,latest_source_day=max(dates,default=None),missing_traded_dates=missing)
+                history_status_set(conn,symbol,kind,today,'PARTIAL' if missing or invalid else 'OK',detail)
+                print(f'History {symbol} {kind}: {accepted}, missing={len(missing)}, invalid={invalid}',flush=True)
+            except Exception as exc:
+                history_status_set(conn,symbol,kind,today,'FAILED',{'error':str(exc)})
+                print(f'History {symbol} {kind} failed: {exc}',flush=True)
+
+
+def save_project_live_client(conn,live):
+    symbol=live['symbol']; current=live.get('current') or {}; day=to_int(current.get('dEven'),0)
+    today=int(tehran_now().strftime('%Y%m%d'))
+    if day!=today or day<HISTORY_START[symbol] or not current_has_trades(current): return
+    code=live.get('inscode'); raw=live.get('client') or {}
+    rec=history_client_row(raw,'LIVE_SNAPSHOT',to_float(current.get('pDrCotVal'),0))
+    if rec is None: return
+    previous=history_get(conn,symbol,'client',day)
+    if previous:
+        old=previous[0][1]
+        if old.get('InsCode')==code and (old.get('Source')=='OFFICIAL_HISTORY' or old.get('ClassifiedVolume',0)>rec['ClassifiedVolume']): return
+    history_put(conn,symbol,'client',day,dict(rec,InsCode=code,CapturedAt=live.get('client_received_at')))
+    conn.commit()
+
+
+def history_export(conn,wb,live_data,index_history):
+    today=int(tehran_now().strftime('%Y%m%d')); prices=[]; clients=[]; events=[]; shares=[]; status=[]; sessions=[]; anchors=[]
+    for symbol in SYMBOLS:
+        start=HISTORY_START[symbol]; allrows=get_daily_rows(conn,symbol)
+        # Recalculate from the full local raw series, export only fixed cumulative range.
+        enriched=enrich_history([r for r in allrows if r['date']<=today]); bydate={r['date']:r for r in enriched}
+        chart=dict(history_get(conn,symbol,'chart'))
+        prior=[r for r in enriched if r['date']<start]
+        if prior:
+            a=prior[-1]; d=a['date']; anchors.append(dict(Symbol=symbol,Date=d,RawClose=a['pclosing'],LocalAdjClose=a['AdjClose'],ProviderAdjClose=chart.get(d,{}).get('AdjClose'),ProviderChartDate=d if d in chart else None,AdjFactor=a['AdjFactor']))
+        for r in enriched:
+            d=r['date']
+            if d<start: continue
+            prices.append(dict(Symbol=symbol,Date=d,Jalali=jalali_date(datetime.strptime(str(d),'%Y%m%d')),InsCode=r['inscode'],Finalized=bool(r['finalized']),Open=r['price_first'],High=r['price_max'],Low=r['price_min'],Last=r['last_price'],Close=r['pclosing'],Yesterday=r['price_yesterday'],Volume=r['volume'],Value_Rial=r['value_rial'],Trades=r['trades'],AdjFactor=r['AdjFactor'],AdjOpen=r['AdjOpen'],AdjHigh=r['AdjHigh'],AdjLow=r['AdjLow'],AdjLast=r['AdjLast'],AdjClose=r['AdjClose'],AdjustmentMethod='LOCAL_YESTERDAY_RATIO',Shares=share_count_on_date(conn,r['inscode'],d),ProviderAdjClose=chart.get(d,{}).get('AdjClose'),ProviderAdjOpen=chart.get(d,{}).get('AdjOpen'),ProviderAdjHigh=chart.get(d,{}).get('AdjHigh'),ProviderAdjLow=chart.get(d,{}).get('AdjLow'),ProviderAdjLast=chart.get(d,{}).get('AdjLast')))
+        for d,r in history_get(conn,symbol,'client'):
+            if start<=d<=today:
+                raw=bydate.get(d); official=raw['volume'] if raw else None
+                clients.append(dict(Symbol=symbol,Date=d,Jalali=jalali_date(datetime.strptime(str(d),'%Y%m%d')),**r,OfficialVolume=official,VolumeMismatch=(r['ClassifiedVolume']-official if official is not None else None)))
+        for d,r in history_get(conn,symbol,'session'):
+            if start<=d<=today: sessions.append(dict(Symbol=symbol,Date=d,**r))
+        for kind,out in [('adjust',events),('shares',shares)]:
+            for d,r in history_get(conn,symbol,kind):
+                if d<=today:
+                    for event in r['Events']: out.append(dict(Symbol=symbol,Date=d,InCumulativeRange=d>=start,**event))
+        for kind in ('raw','client','adjust','shares','chart'):
+            checked=conn.execute('SELECT * FROM project_history_sync WHERE symbol=? AND kind=?',(symbol,kind)).fetchone()
+            detail=json.loads(checked['detail']) if checked else {}
+            status.append(dict(Symbol=symbol,Dataset=kind,StartDate=start,StartJalali=jalali_date(datetime.strptime(str(start),'%Y%m%d')),CheckedDate=checked['checked_day'] if checked else None,Status=(checked['status'] if checked and checked['checked_day']==today else 'STALE_OR_NOT_CHECKED'),LatestLocalTraded=max(bydate,default=None),**detail))
+    # Index history uses the existing source; keep dated past rows across reports.
+    for r in index_history or []:
+        d=to_int(r.get('Date'),0); label=r.get('Index'); val=history_number(r.get('IndexValue_Normalized'))
+        if label in INDEX_TARGETS and 20261112<=d<=today and val and d<today:
+            history_put(conn,label,'index',d,r)
+    conn.commit()
+    indices=[]
+    for label in INDEX_TARGETS:
+        indices.extend(r for d,r in history_get(conn,label,'index') if 20261112<=d<=today)
+        indices.extend(dict(r,Source='CURRENT_HISTORY_PROVISIONAL') for r in index_history or [] if r.get('Index')==label and to_int(r.get('Date'),0)==today)
+    for name,rows in [('HISTORY_UPDATE',prices),('CLIENT_HISTORY',clients),('HISTORY_SESSIONS',sessions),('HISTORY_ANCHORS',anchors),('PRICE_ADJUST_EVENTS',events),('SHARE_CHANGES',shares),('INDEX_HISTORY_UPDATE',indices),('HISTORY_STATUS',status)]:
+        write_sheet(wb,name,rows)
+
+
+def project_history_worker():
+    conn=connect_db()
+    try: sync_project_history(conn)
+    except Exception as exc: print('Project history worker failed:',exc,flush=True)
+    finally: conn.close()
+
+
 
 def rolling_mean(values, period):
     out = []
@@ -3722,11 +4042,7 @@ def aggregate_cached_intraday(
 # ============================================================
 
 def collect_live_symbol(conn, symbol):
-    inscode = meta_get(conn, f"inscode:{symbol}")
-
-    if not inscode:
-        inscode = find_symbol_online(symbol)
-        meta_set(conn, f"inscode:{symbol}", inscode)
+    inscode = resolve_inscode(conn, symbol)
 
     # --------------------------------------------------------
     # Current price
@@ -3758,7 +4074,7 @@ def collect_live_symbol(conn, symbol):
     )
 
     # Store today's evolving daily bar only after actual trades start.
-    if current_volume > 0 and current_close > 0:
+    if current_volume > 0 and current_close > 0 and market_date == int(tehran_now().strftime("%Y%m%d")):
         upsert_daily(
             conn,
             symbol,
@@ -4023,7 +4339,7 @@ def _normalize_index_history(label, code, rows):
         out.append(rr)
 
     out.sort(key=lambda x: to_int(x.get("Date"), 0))
-    return out[-INDEX_CONTEXT_DAYS:]
+    return out
 
 
 def collect_market_indices(conn):
@@ -4465,7 +4781,10 @@ def write_readme(wb):
         ("Persistent DB", str(DB_PATH)),
         ("SUMMARY", "LiveVolume/volume ratios use ClientType; OfficialVolume/LiveValue/LiveTrades retain the official feed. Daily history retains official finalized data."),
         ("MARKET_INDICES", "Current TSETMC شاخص کل and شاخص کل هم‌وزن on every run."),
-        ("History export", "Set TSETMC_EXPORT_HISTORY=1 to include DAILY_260D, MONTHLY_ALL and INDEX_HISTORY_260D."),
+        ("History export", "HISTORY_UPDATE and CLIENT_HISTORY: fixed per-symbol start through report date. HISTORY_STATUS: last sync, errors and known gaps. Other historical sheets remain optional."),
+        ("History adjustment", "Adj fields use LOCAL_YESTERDAY_RATIO; ProviderAdj fields use official chart a=1 when available. HISTORY_ANCHORS links the earlier source to the new scale. PRICE_ADJUST_EVENTS contains official events. Today may be provisional."),
+        ("Client history", "Official daily values in rial; derived money fields in toman. Live today may be provisional or estimated; missing values are blank, not zero."),
+        ("History coverage", "No-trade records in HISTORY_SESSIONS; missing traded sessions checked against returned API dates, not an independent exchange calendar."),
         ("PV_5M_TODAY", "Today's real TSETMC trade-price path in 5-minute buckets (TradeHistory/TradeIntraDay)."),
         ("PV_QUALITY", "Intraday price-path quality; official daily volume still comes from ClosingPriceInfo."),
         ("CLIENT_INTRADAY", "Raw endpoint receipt times and source; volume=official, classified_volume=one ClientType side. Missing/stale packets carry quality flags."),
@@ -4565,7 +4884,7 @@ def build_output(conn, live_data, output_path, market_indices=None, index_histor
         for r in range(2, ws_idx.max_row + 1):
             ws_idx.cell(r, c).number_format = "0.00"
     if EXPORT_HISTORY_SHEETS:
-        write_sheet(wb, "INDEX_HISTORY_260D", index_history or [], rtl=True)
+        write_sheet(wb, "INDEX_HISTORY_260D", [r for label in INDEX_TARGETS for r in [x for x in (index_history or []) if x.get("Index")==label][-INDEX_CONTEXT_DAYS:]], rtl=True)
 
     write_sheet(wb, "PV_5M_TODAY", all_pv)
     write_sheet(wb, "PV_QUALITY", all_quality)
@@ -4587,6 +4906,7 @@ def build_output(conn, live_data, output_path, market_indices=None, index_histor
     write_sheet(wb, "CODAL", all_codal, rtl=True)
     write_sheet(wb, "MESSAGES", all_messages, rtl=True)
 
+    history_export(conn, wb, live_data, index_history)
     write_sheet(wb, "API_STATUS", api_status_list())
 
     temporary = Path(output_path).with_name("." + Path(output_path).name + ".tmp.xlsx")
@@ -4735,9 +5055,18 @@ def telegram_get_updates(offset=None):
 
 def build_status_text(conn, live_data):
     lines = ["📊 TSETMC — وضعیت لحظه‌ای"]
-    for live in live_data or []:
-        s = make_summary(conn, live)
-        symbol = s.get("Symbol") or "?"
+    by_symbol = {live.get("symbol"): live for live in (live_data or [])}
+    lines.append(f"نمادهای دریافت‌شده: {len(set(by_symbol) & set(SYMBOLS))} از {len(SYMBOLS)}")
+    for symbol in SYMBOLS:
+        live = by_symbol.get(symbol)
+        if live is None:
+            lines.extend(["", f"⚠️ {symbol_tag(symbol)}: داده در آخرین چرخه موجود نیست؛ لاگ Fast/Heavy بررسی شود."])
+            continue
+        try:
+            s = make_summary(conn, live)
+        except Exception as exc:
+            lines.extend(["", f"⚠️ {symbol_tag(symbol)}: خطای ساخت خلاصه ({type(exc).__name__})"])
+            continue
         last_price = to_float(s.get("LastPrice"), 0)
         close_price = to_float(s.get("ClosingPrice"), 0)
         last_pct = to_float(s.get("LastChangePct"), 0)
@@ -4750,10 +5079,16 @@ def build_status_text(conn, live_data):
         lines.append(f"▪️ {symbol_tag(symbol)}")
         lines.append(f"آخرین: {fmt_price_pct(last_price, pct=last_pct)} {pct_emoji(last_pct)}")
         lines.append(f"پایانی: {fmt_price_pct(close_price, pct=close_pct)} {pct_emoji(close_pct)}")
+        date_value = to_int(live.get("current", {}).get("dEven"), 0)
+        if date_value != int(tehran_now().strftime("%Y%m%d")):
+            lines.append(f"⚠️ تاریخ داده: {date_value or 'نامشخص'}؛ داده امروز تأیید نشده")
+        sessions = to_int(s.get("AvgVol20_Sessions"), 0)
         if s.get("LiveVolume") is None:
+            lines.append("آمار حقیقی/حقوقی معتبر موجود نیست.")
             continue
         vr_txt = f"{to_float(vr20,0):.2f}×" if vr20 is not None else "-"
-        lines.append(f"حجم کل: {fmt_compact_num(volume)} | {vr_txt} میانگین ۲۰روزه")
+        basis = f"میانگین {sessions} جلسه" + (" (سابقه محدود)" if sessions < 20 else "")
+        lines.append(f"حجم کل: {fmt_compact_num(volume)} | {vr_txt} {basis}")
         if real_net:
             lines.append(f"خالص حقیقی: {fmt_compact_num(real_net)} {'🟢' if real_net>0 else '🔴'}")
         legal_buy = to_float(s.get("LegalBuyVolume"), 0)
@@ -4794,7 +5129,7 @@ def build_status_text(conn, live_data):
             direction = "آخرین بالاتر از پایانی" if gap > 0 else "آخرین پایین‌تر از پایانی"
             lines.append(f"⚠️ {direction}: {gap:+.2f} واحد درصد")
         if vr20 is not None and to_float(vr20,0) >= 2.0:
-            lines.append(f"🔥 حجم غیرعادی: {to_float(vr20,0):.2f}× میانگین ۲۰روزه")
+            lines.append(f"🔥 حجم غیرعادی: {to_float(vr20,0):.2f}× {basis}")
 
     return "\n".join(lines)
 
@@ -5148,10 +5483,7 @@ def deliver_end_of_day_reports(conn, live_data, report_path=None, report_complet
 
 def collect_fast_symbol(conn, symbol):
     """Lightweight snapshot: price + client type + best limits only."""
-    inscode = meta_get(conn, f"inscode:{symbol}")
-    if not inscode:
-        inscode = find_symbol_online(symbol)
-        meta_set(conn, f"inscode:{symbol}", inscode)
+    inscode = resolve_inscode(conn, symbol)
 
     p = api_get(
         f"ClosingPrice/GetClosingPriceInfo/{inscode}",
@@ -5173,7 +5505,7 @@ def collect_fast_symbol(conn, symbol):
     final_last_date = to_int(current.get("finalLastDate"), 0)
     is_final = market_date > 0 and final_last_date == market_date
 
-    if current_volume > 0 and current_close > 0:
+    if current_volume > 0 and current_close > 0 and market_date == int(tehran_now().strftime("%Y%m%d")):
         upsert_daily(conn, symbol, inscode, current, finalized=is_final)
 
     client = {}
@@ -5243,6 +5575,7 @@ def run_fast_snapshot(conn):
                 deliver_market_alert(conn, alert_text)
 
             save_client_intraday(conn, live, captured_at=captured_at)
+            save_project_live_client(conn, live)
             save_best_limits_intraday(conn, live)
         except Exception as e:
             print(f"FAST {symbol} failed: {e}")
@@ -5277,6 +5610,7 @@ def run_once(conn, output_path=None):
             live = collect_live_symbol(conn, symbol)
             live_data.append(live)
             save_client_intraday(conn, live)
+            save_project_live_client(conn, live)
             save_best_limits_intraday(conn, live)
         except Exception as e:
             print(f"  FAILED: {e}")
@@ -5980,10 +6314,13 @@ def bot_handle_message(conn, msg, live_data=None, report_state=None):
             admin_report(conn,uid,msg); return
         if command == "/status":
             if live_data:
-                bot_send(uid, build_status_text(conn, live_data))
+                for part in split_telegram_text(build_status_text(conn, live_data)):
+                    bot_send(uid, part)
             else:
                 path = latest_report()
                 bot_send(uid, "داده زنده در حافظه این اجرا موجود نیست. آخرین گزارش: " + (path.name if path else "ناموجود") + "\n/report")
+                for part in split_telegram_text(build_status_text(conn, [])):
+                    bot_send(uid, part)
             return
     if command in ("/start", "/menu"):
         bot_welcome(conn, uid, name=(msg.get("from") or {}).get("first_name"))
@@ -6265,7 +6602,6 @@ def heavy_worker(stop_event, report_state, report_lock):
     """Run heavy collection/report generation every 5 minutes without blocking fast snapshots."""
     conn = connect_db()
     try:
-        ensure_bootstrap(conn)
         while not stop_event.is_set():
             started = time.time()
             out = APP_DIR / f"TSETMC_HEAVY_{tehran_now().strftime('%Y%m%d_%H%M%S')}.xlsx"
@@ -6303,7 +6639,8 @@ def collector_main(shared_runtime=None):
     runtime = shared_runtime if shared_runtime is not None else {"live_data": [], "report_state": report_state}
     runtime["report_state"] = report_state
     try:
-        ensure_bootstrap(conn)
+        if shared_runtime is None:
+            sync_project_history(conn)
         live_data = []
         last_fast_time = 0.0
         if shared_runtime is None:
@@ -6414,12 +6751,16 @@ def persistent_service():
         runtime = {"live_data":[],"report_state":{}}
         workers = bot_launch_workers(SERVICE_STOP,runtime)
         market = None
+        history_thread = None
         try:
             while not SERVICE_STOP.is_set():
                 now = tehran_now(); day = now.strftime("%Y%m%d"); clock = hhmmss(now)
                 if now.weekday() in (3,4) or not 73000 <= clock < 220000:
                     break
                 trading = now.weekday() not in (3,4) and day not in os.getenv("NABZ_MARKET_HOLIDAYS", "").split(",")
+                if trading and history_thread is None:
+                    history_thread = threading.Thread(target=project_history_worker,name="nabz-history-sync")
+                    history_thread.start()
                 if trading and MARKET_START_HHMMSS <= clock <= MARKET_END_HHMMSS and meta_get(conn,"v4_market_finished") != day and (market is None or not market.is_alive()):
                     market = threading.Thread(target=collector_main,args=(runtime,),name="nabz-market")
                     market.start()
@@ -6432,6 +6773,7 @@ def persistent_service():
         finally:
             SERVICE_STOP.set()
             if market: market.join()
+            if history_thread: history_thread.join()
             for worker in workers: worker.join()
             conn.close()
 
@@ -6443,7 +6785,7 @@ def main():
         collector_main(); return
     conn = connect_db()
     try:
-        ensure_bootstrap(conn)
+        sync_project_history(conn)
         output_path, _ = run_once(conn)
         print("Output:", output_path)
     finally: conn.close()
