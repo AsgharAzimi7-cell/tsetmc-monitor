@@ -142,7 +142,7 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 TELEGRAM_CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
 COLLECTOR_MODE = os.getenv("COLLECTOR_MODE", "0") == "1"
-# Optional for persistent servers only; leave disabled for scheduled GitHub/short-lived jobs.
+# Continuous Telegram service; market collection remains limited to trading sessions.
 COLLECTOR_CONTINUOUS = os.getenv("COLLECTOR_CONTINUOUS", "0") == "1"
 # Optional public channel URL for private alerts. Does not affect channel publication.
 TELEGRAM_CHANNEL_USERNAME = os.getenv("TELEGRAM_CHANNEL_USERNAME", "NabzTablo").lstrip("@").strip()
@@ -151,7 +151,7 @@ PERSONAL_ALERT_MAX_AGE_SECONDS = max(60, int(os.getenv("PERSONAL_ALERT_MAX_AGE_S
 SNAPSHOT_SECONDS = max(15, int(os.getenv("SNAPSHOT_SECONDS", "30")))
 HEAVY_REFRESH_SECONDS = max(60, int(os.getenv("HEAVY_REFRESH_SECONDS", "300")))
 EXPORT_HISTORY_SHEETS = os.getenv("TSETMC_EXPORT_HISTORY", "0") == "1"
-COLLECTOR_VERSION = "2026-11-30.5-v4-chart-caption"
+COLLECTOR_VERSION = "2026-11-30.6-v4-24h"
 ADMIN_INBOX_ID = os.getenv("TELEGRAM_ADMIN_INBOX_ID", "").strip()
 REPORT_DIR_OVERRIDE = os.getenv("NABZ_DATA_DIR", "").strip()
 REQUIRE_EXISTING_DB = os.getenv("NABZ_REQUIRE_EXISTING_DB", "0") == "1"
@@ -6827,6 +6827,7 @@ def bot_handle_message(conn, msg, live_data=None, report_state=None):
             if not os.getenv("GITHUB_ACTIONS"):
                 bot_send(uid,"این دستور ذخیره GitHub فقط در اجرای GitHub فعال است."); return
             bot_send(uid,"درخواست توقف ثبت شد؛ پس از پایان عملیات جاری و بارگذاری دیتابیس، پیام تأیید جداگانه دریافت می‌کنید.")
+            meta_set(conn,"v4_maintenance_pause","1")
             (APP_DIR / ".saveandstop").touch()
             SERVICE_STOP.set(); return
         if command == "/reopen" and args.isdigit():
@@ -7277,6 +7278,16 @@ def collector_main(shared_runtime=None):
         conn.close()
 
 
+def service_market_windows(now):
+    """Tehran calendar; bot availability is independent of these two windows."""
+    day = now.strftime("%Y%m%d")
+    holidays = {x.strip() for x in os.getenv("NABZ_MARKET_HOLIDAYS", "").split(",")}
+    trading = now.weekday() not in (3, 4) and day not in holidays
+    clock = hhmmss(now)
+    return (trading and 74000 <= clock <= MARKET_END_HHMMSS,
+            trading and MARKET_START_HHMMSS <= clock <= MARKET_END_HHMMSS)
+
+
 def persistent_service():
     # Linux file lock prevents duplicate local getUpdates processes. Disable GitHub separately.
     import fcntl
@@ -7307,16 +7318,16 @@ def persistent_service():
         workers = bot_launch_workers(SERVICE_STOP,runtime)
         market = None
         history_thread = None
+        history_day_started = None
         try:
             while not SERVICE_STOP.is_set():
                 now = tehran_now(); day = now.strftime("%Y%m%d"); clock = hhmmss(now)
-                if now.weekday() in (3,4) or not 73000 <= clock < 220000:
-                    break
-                trading = now.weekday() not in (3,4) and day not in os.getenv("NABZ_MARKET_HOLIDAYS", "").split(",")
-                if trading and history_thread is None:
+                history_window, market_window = service_market_windows(now)
+                if history_window and history_day_started != day and (history_thread is None or not history_thread.is_alive()):
+                    history_day_started = day
                     history_thread = threading.Thread(target=project_history_worker,name="nabz-history-sync")
                     history_thread.start()
-                if trading and MARKET_START_HHMMSS <= clock <= MARKET_END_HHMMSS and meta_get(conn,"v4_market_finished") != day and (market is None or not market.is_alive()):
+                if market_window and meta_get(conn,"v4_market_finished") != day and (market is None or not market.is_alive()):
                     market = threading.Thread(target=collector_main,args=(runtime,),name="nabz-market")
                     market.start()
                 # Allow end-of-day alert delivery time; report when session actually ended.
