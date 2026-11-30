@@ -2,11 +2,13 @@ name: TSETMC Automatic Collector
 
 on:
   schedule:
-    # UTC; market window 05:15–09:00 UTC (08:45–12:30 Tehran).
-    # Telegram: 07:30–22:00 Tehran, Saturday–Wednesday. Three sequential slices.
-    - cron: '0 4 * * 0-3,6'
-    - cron: '25 9 * * 0-3,6'
-    - cron: '0 14 * * 0-3,6'
+    # UTC; all seven days. No planned handoff during the Tehran market session.
+    # Tehran handoffs: 03:17, 07:37, 12:55, 17:47, 22:37.
+    - cron: '7 4 * * *'
+    - cron: '25 9 * * *'
+    - cron: '17 14 * * *'
+    - cron: '7 19 * * *'
+    - cron: '47 23 * * *'
   workflow_dispatch:
     inputs:
       migrate_v3:
@@ -45,7 +47,7 @@ jobs:
           NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
           MIGRATE_V3: ${{ inputs.migrate_v3 || false }}
         run: python github_support/state.py restore
-      - name: Run collector and daytime bot (one time slice)
+      - name: Run collector and 24h bot (one time slice)
         id: service
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -65,9 +67,11 @@ jobs:
         run: |
           set -eu
           umask 077
+          gate=$(python github_support/state.py gate)
+          if [[ "$gate" == 0 ]]; then echo "Maintenance pause: use Run workflow to resume"; exit 0; fi
           seconds=$(python github_support/state.py seconds)
-          echo "Time slice until next scheduled handoff or 22:00: $seconds seconds"
-          if [[ "$seconds" == 0 ]]; then echo "Outside service window; save restored state only"; exit 0; fi
+          echo "Time slice until next scheduled handoff: $seconds seconds"
+          if [[ "$seconds" == 0 ]]; then echo "Handoff boundary; save restored state only"; exit 0; fi
           # SIGTERM requests graceful DB/worker shutdown. Hard limit is a last resort.
           set +e
           timeout --signal=TERM --kill-after=480s "${seconds}s" python -u TSETMC_COLLECTOR_FINAL_V4.py
