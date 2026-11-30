@@ -151,7 +151,7 @@ PERSONAL_ALERT_MAX_AGE_SECONDS = max(60, int(os.getenv("PERSONAL_ALERT_MAX_AGE_S
 SNAPSHOT_SECONDS = max(15, int(os.getenv("SNAPSHOT_SECONDS", "30")))
 HEAVY_REFRESH_SECONDS = max(60, int(os.getenv("HEAVY_REFRESH_SECONDS", "300")))
 EXPORT_HISTORY_SHEETS = os.getenv("TSETMC_EXPORT_HISTORY", "0") == "1"
-COLLECTOR_VERSION = "2026-11-30.4-v4-chart-branding"
+COLLECTOR_VERSION = "2026-11-30.5-v4-chart-caption"
 ADMIN_INBOX_ID = os.getenv("TELEGRAM_ADMIN_INBOX_ID", "").strip()
 REPORT_DIR_OVERRIDE = os.getenv("NABZ_DATA_DIR", "").strip()
 REQUIRE_EXISTING_DB = os.getenv("NABZ_REQUIRE_EXISTING_DB", "0") == "1"
@@ -6457,19 +6457,10 @@ def chart_png(points,intraday,symbol,period,mode='raw'):
 
 def chart_caption(symbol,period,intraday,mode,notes):
     kind='پنج‌دقیقه‌ای' if intraday else 'تعدیل‌شده' if mode=='adj' else 'تعدیل‌نشده'
-    routine={
-        'بخشی از جلسات از داده ذخیره‌شده همین نماد تکمیل شد.',
-        'آمار امروز تا آخرین به‌روزرسانی تابلو است؛ حافظه لحظه‌ای حداکثر دو دقیقه اعتبار دارد.'
-    }
-    warnings=list(dict.fromkeys(line.strip() for note in notes for line in note.splitlines()
-                               if line.strip() and line.strip() not in routine))
-    heading=f'📊 {symbol} | نمودار {kind}\n{period}'
+    heading=f'📊 {symbol} | {kind}\n{period}'
     footer='نبض تابلو؛ رصد هوشمند معاملات بورس\n📡 @NabzTablo\n🤖 @tsetmc_monitor_mr_bot'
-    detail='\n'.join('⚠️ '+line for line in warnings)
-    # Reserve room for branding even with many source warnings (Telegram caption limit).
-    budget=980-len(heading)-len(footer)-4
-    if len(detail)>budget: detail=detail[:max(0,budget-1)]+'…'
-    return '\n\n'.join(part for part in (heading,detail,footer) if part)
+    # The period is the actual plotted range; no duplicate source/coverage text.
+    return heading+'\n\n'+footer
 
 
 def chart_reply(conn,job):
@@ -6488,12 +6479,9 @@ def chart_reply(conn,job):
         if mode=='adj': daily,extra=chart_adjusted(code,daily,first,last,conn,symbol); notes+=extra
         if not daily: return None,'\n'.join([title,'داده روزانه معتبر پیدا نشد.']+notes)
         points=[(i,jalali_date(datetime.strptime(str(day),'%Y%m%d')),p,v) for i,(day,(p,v)) in enumerate(sorted(daily.items()))]
-        # Ordinary non-trading days at either edge do not need a coverage notice.
-        actual_first=datetime.strptime(str(min(daily)),'%Y%m%d').date()
-        actual_last=datetime.strptime(str(max(daily)),'%Y%m%d').date()
-        if ((actual_first-first).days>7 or (last-actual_last).days>7 or
-                any('تأیید نشد' in n or 'فاقد قیمت' in n or 'ناقص' in n or 'قدیمی' in n or 'تعدیلات جدید' in n for n in notes)):
-            notes.append('بازه دارای داده: '+fa_num(points[0][1])+' تا '+fa_num(points[-1][1]))
+        # Label the actual plotted range rather than the requested end date.
+        actual_first=fa_num(points[0][1]); actual_last=fa_num(points[-1][1])
+        period=actual_first if actual_first==actual_last else f'{actual_first} تا {actual_last}'
     return chart_png(points,intraday,symbol,period,mode),chart_caption(symbol,period,intraday,mode,notes)
 
 
