@@ -122,6 +122,7 @@ import time
 import threading
 import signal
 import zipfile
+import zlib
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -150,7 +151,7 @@ PERSONAL_ALERT_MAX_AGE_SECONDS = max(60, int(os.getenv("PERSONAL_ALERT_MAX_AGE_S
 SNAPSHOT_SECONDS = max(15, int(os.getenv("SNAPSHOT_SECONDS", "30")))
 HEAVY_REFRESH_SECONDS = max(60, int(os.getenv("HEAVY_REFRESH_SECONDS", "300")))
 EXPORT_HISTORY_SHEETS = os.getenv("TSETMC_EXPORT_HISTORY", "0") == "1"
-COLLECTOR_VERSION = "2026-11-29.3-v4-github-cumulative-history"
+COLLECTOR_VERSION = "2026-11-30.3-v4-persistent-chart-cache"
 ADMIN_INBOX_ID = os.getenv("TELEGRAM_ADMIN_INBOX_ID", "").strip()
 REPORT_DIR_OVERRIDE = os.getenv("NABZ_DATA_DIR", "").strip()
 REQUIRE_EXISTING_DB = os.getenv("NABZ_REQUIRE_EXISTING_DB", "0") == "1"
@@ -825,6 +826,7 @@ def connect_db():
         callback_id TEXT PRIMARY KEY, created REAL NOT NULL)""")
     conn.commit()
     history_schema(conn)
+    chart_schema(conn)
     return conn
 
 
@@ -3022,14 +3024,7 @@ def bootstrap_history_from_api(conn):
         print(f"  {symbol}")
         inscode = resolve_inscode(conn, symbol)
 
-        p = api_get(
-            f"ClosingPrice/GetClosingPriceDailyList/{inscode}/0",
-            symbol,
-            "ONE_TIME_DailyHistory",
-            allow_fail=False,
-        )
-
-        rows = unwrap_list(p, ("closingPriceDaily",))
+        rows,_,_=chart_full_source(conn,symbol,inscode,'raw')
 
         for r in rows:
             if not isinstance(r, dict):
@@ -3076,16 +3071,7 @@ def backfill_missing_symbol_histories(conn, required_sessions=200):
         try:
             inscode = resolve_inscode(conn, symbol)
 
-            payload = api_get(
-                f"ClosingPrice/GetClosingPriceDailyList/{inscode}/0",
-                symbol, "MISSING_SYMBOL_History", allow_fail=False,
-            )
-            # Do not accept an arbitrary list from an unrelated JSON property.
-            rows = payload if isinstance(payload, list) else (
-                payload.get("closingPriceDaily") if isinstance(payload, dict) else None
-            )
-            if not isinstance(rows, list) or not rows:
-                raise RuntimeError("No official historical daily records returned")
+            rows,_,_=chart_full_source(conn,symbol,inscode,'raw')
 
             accepted = 0
             for r in rows:
@@ -3276,7 +3262,10 @@ def sync_project_history(conn, stop_event=None):
             checked=conn.execute('SELECT * FROM project_history_sync WHERE symbol=? AND kind=?',(symbol,kind)).fetchone()
             if checked and checked['checked_day']==today and checked['status']=='OK': continue
             try:
-                rows=project_adjusted_chart(code) if kind=='chart' else history_list(api_get(path,symbol,'ProjectHistory_'+kind,allow_fail=False),key)
+                if kind in ('raw','chart'):
+                    rows,_,_=chart_full_source(conn,symbol,code,'adjusted' if kind=='chart' else 'raw')
+                else:
+                    rows=history_list(api_get(path,symbol,'ProjectHistory_'+kind,allow_fail=False),key)
                 anchor=max((history_day(r,datekey) for r in rows if history_day(r,datekey)<start),default=0) if kind=='chart' else 0
                 if kind in ('raw','client') and not rows: raise ValueError('Empty history')
                 dates=set(); invalid=0; accepted=0
@@ -5796,6 +5785,7 @@ def bot_home_buttons(active=None, member=True):
         buttons[-1].append({"text": "🔕 توقف موقت", "callback_data": "p:pause"})
     elif active is False:
         buttons[-1].append({"text": "🔔 فعال‌سازی", "callback_data": "p:resume"})
+    buttons.append([{"text": "📊 نمودار سهم", "callback_data": "p:chart"}])
     buttons.append([{"text": "ℹ️ راهنما", "callback_data": "p:help"},
                     {"text": "✉️ پیام به مدیر", "callback_data": "p:contact"}])
     if TELEGRAM_CHANNEL_USERNAME:
@@ -5901,6 +5891,7 @@ def bot_settings(conn, uid, edit_message_id=None):
 
 def bot_help_text():
     return ("ℹ️ <b>راهنمای نبض تابلو</b>\n\n"
+            "📊 /chart — نمودار قیمت و حجم با تقویم شمسی\n"
             "📈 /symbols — انتخاب نمادها\n"
             "🔔 /alerts — انتخاب هشدارها\n"
             "📋 /settings — تنظیمات من\n"
@@ -5927,7 +5918,7 @@ def bot_match_symbol(text):
 
 def bot_set_commands():
     """Fill Telegram's '/' menu once per run; failures are harmless."""
-    user = [("start", "منوی اصلی"), ("symbols", "انتخاب نمادها"), ("alerts", "انتخاب هشدارها"),
+    user = [("start", "منوی اصلی"), ("chart", "نمودار سهم و تقویم شمسی"), ("symbols", "انتخاب نمادها"), ("alerts", "انتخاب هشدارها"),
             ("settings", "تنظیمات من"), ("stop", "توقف موقت هشدارها"), ("resume", "فعال‌سازی دوباره"),
             ("help", "راهنما"), ("contact", "پیام به مدیر"), ("privacy", "حریم خصوصی")]
     admin = [("stats", "آمار کاربران"), ("users", "فهرست کاربران"), ("inbox", "پیام‌های باز"),
@@ -5982,10 +5973,543 @@ def bot_toggle(conn, uid, table, column, value):
     conn.commit()
 
 
+# Private charts: Jalali calendar with persistent state and a separate worker.
+CHART_DIGITS = str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩','01234567890123456789')
+CHART_MONTHS = ('فروردین','اردیبهشت','خرداد','تیر','مرداد','شهریور','مهر','آبان','آذر','دی','بهمن','اسفند')
+
+class ChartMessage(Exception):
+    pass
+
+
+def chart_schema(conn):
+    conn.execute('''CREATE TABLE IF NOT EXISTS bot_chart_calendar_v2 (user_id INTEGER PRIMARY KEY, state TEXT NOT NULL)''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS bot_chart_jobs (
+        user_id INTEGER NOT NULL, request_id TEXT NOT NULL, symbol TEXT NOT NULL,
+        first TEXT NOT NULL, last TEXT NOT NULL, created REAL NOT NULL, done INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0, retry_after REAL NOT NULL DEFAULT 0,
+        mode TEXT NOT NULL DEFAULT 'raw', PRIMARY KEY(user_id,request_id))''')
+    if 'mode' not in {r[1] for r in conn.execute('PRAGMA table_info(bot_chart_jobs)')}:
+        conn.execute("ALTER TABLE bot_chart_jobs ADD COLUMN mode TEXT NOT NULL DEFAULT 'raw'")
+    conn.execute("""CREATE TABLE IF NOT EXISTS chart_source_cache_v1 (
+        kind TEXT NOT NULL, cache_key TEXT NOT NULL, fetched REAL NOT NULL DEFAULT 0,
+        retry_after REAL NOT NULL DEFAULT 0, payload BLOB,
+        PRIMARY KEY(kind,cache_key))""")
+    conn.commit()
+
+
+# Shared persistent cache. Locks cover the source request, not the market collection loop.
+_CHART_CACHE_LOCKS = [threading.Lock() for _ in range(64)]
+
+
+def chart_cache_epoch(kind, stamp):
+    local = datetime.fromtimestamp(stamp, TEHRAN_TZ)
+    # Adjustments can restate all historical prices: refresh once after opening
+    # and once after the close, in addition to the pre-opening daily refresh.
+    return (local.date(), (0 if local.hour < 9 else 1 if (local.hour,local.minute) < (13,15) else 2) if kind == 'adjusted' else 0)
+
+
+def chart_cache_read(conn,kind,key):
+    r=conn.execute('SELECT fetched,retry_after,payload FROM chart_source_cache_v1 WHERE kind=? AND cache_key=?',(kind,key)).fetchone()
+    if not r: return None,0,0
+    try: data=json.loads(zlib.decompress(r['payload'])) if r['payload'] is not None else None
+    except (ValueError,TypeError,zlib.error): data=None
+    return data,r['fetched'],r['retry_after']
+
+
+def chart_cache_save(conn,kind,key,data,stamp):
+    payload=zlib.compress(json.dumps(data,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode('utf-8'),3)
+    with conn:
+        conn.execute("""INSERT INTO chart_source_cache_v1(kind,cache_key,fetched,retry_after,payload) VALUES(?,?,?,0,?)
+            ON CONFLICT(kind,cache_key) DO UPDATE SET fetched=excluded.fetched,retry_after=0,payload=excluded.payload""",(kind,key,stamp,payload))
+
+
+def chart_cache_fetch(conn,kind,key,loader,fresh,allow_stale=False,validate=None):
+    """Return (data, fetched timestamp, stale). Never replace good data on failure."""
+    key=str(key)
+    with _CHART_CACHE_LOCKS[hash((kind,key)) % len(_CHART_CACHE_LOCKS)]:
+        data,stamp,retry=chart_cache_read(conn,kind,key); now=time.time()
+        if data is not None and fresh(data,stamp,now): return data,stamp,False
+        if now>=retry:
+            try:
+                new=loader()
+                if new is None: raise ValueError('Empty cache source')
+                if validate: validate(new,data)
+                stamp=time.time(); chart_cache_save(conn,kind,key,new,stamp)
+                return new,stamp,False
+            except Exception as exc:
+                # Short cooldown protects TSETMC during outages and repeated user requests.
+                with conn:
+                    conn.execute("""INSERT INTO chart_source_cache_v1(kind,cache_key,retry_after) VALUES(?,?,?)
+                        ON CONFLICT(kind,cache_key) DO UPDATE SET retry_after=excluded.retry_after""",(kind,key,time.time()+120))
+                print(f'Chart cache {kind} refresh failed: {type(exc).__name__}',flush=True)
+        if data is not None and allow_stale: return data,stamp,True
+        raise ChartMessage('منبع داده موقتاً در دسترس نیست؛ پس از چند دقیقه دوباره تلاش کنید.')
+
+
+def chart_cache_date(stamp):
+    dt=datetime.fromtimestamp(stamp,TEHRAN_TZ)
+    return fa_num(jalali_date(dt)+' '+dt.strftime('%H:%M'))
+
+
+def chart_full_source(conn,symbol,code,kind,allow_stale=False):
+    def load():
+        if kind=='adjusted': return project_adjusted_chart(code)
+        return history_list(api_get(f'ClosingPrice/GetClosingPriceDailyList/{code}/0',symbol,'ChartDaily',allow_fail=False),'closingPriceDaily')
+    def dates(rows):
+        result=set()
+        if not isinstance(rows,list) or not rows: raise ValueError('Empty history')
+        for r in rows:
+            day=history_day(r,'dEven')
+            if not day or str(r.get('insCode') or code)!=str(code): raise ValueError('Invalid instrument/date')
+            if kind=='adjusted':
+                if history_number(r.get('AdjClose')) is None: raise ValueError('Invalid adjusted price')
+                if history_number(r.get('AdjClose')): result.add(day)
+            else:
+                p,v=history_number(r.get('pClosing')),history_number(r.get('qTotTran5J'))
+                if p is None or v is None or (v>0 and p<=0): raise ValueError('Invalid price/volume')
+                if p and v: result.add(day)
+        return result
+    def validate(new,old):
+        new_dates=dates(new)
+        # Do not silently overwrite a complete history with a truncated response.
+        if old is not None and not dates(old).issubset(new_dates): raise ValueError('History lost previously known sessions')
+    return chart_cache_fetch(conn,kind,code,load,
+        lambda data,stamp,now:chart_cache_epoch(kind,stamp)==chart_cache_epoch(kind,now),allow_stale,validate)
+
+
+def chart_date(y,m,d):
+    if not 1300 <= y <= 1500 or not 1 <= m <= 12 or not 1 <= d <= 31:
+        raise ChartMessage('تاریخ شمسی معتبر نیست.')
+    wanted=f'{y:04d}/{m:02d}/{d:02d}'
+    lo=datetime(y+621,3,18).date(); hi=lo+timedelta(days=370)
+    while lo<hi:
+        mid=lo+(hi-lo)//2
+        if jalali_date(mid)<wanted: lo=mid+timedelta(days=1)
+        else: hi=mid
+    if jalali_date(lo)!=wanted: raise ChartMessage('تاریخ شمسی معتبر نیست.')
+    return lo
+
+
+def chart_parse_dates(text,today):
+    s=text.translate(CHART_DIGITS).strip().replace('.','/')
+    quick={'امروز':1,'30 روزه':30,'90 روزه':90}
+    if s in quick: return today-timedelta(days=quick[s]-1),today
+    s=re.sub(r'(?<!\d)(\d{4})(\d{2})(\d{2})(?!\d)',r'\1/\2/\3',s)
+    dates=re.fullmatch(r'(?:از\s+)?(\d{4}[-/]\d{1,2}[-/]\d{1,2})(?:\s*(?:تا|الی|–|—|\s)\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2}))?',s)
+    if not dates: raise ChartMessage('از تقویم استفاده کنید یا تاریخ شمسی مانند ۱۴۰۵/۰۹/۰۹ را وارد کنید.')
+    a=chart_date(*map(int,re.split('[-/]',dates[1])))
+    b=chart_date(*map(int,re.split('[-/]',dates[2]))) if dates[2] else a
+    if b<a or b>today: raise ChartMessage('بازه نامعتبر است؛ پایان باید بعد از شروع و حداکثر امروز باشد.')
+    return a,b
+
+
+def chart_state(conn,uid):
+    r=conn.execute('SELECT state FROM bot_chart_calendar_v2 WHERE user_id=?',(uid,)).fetchone()
+    return json.loads(r[0]) if r else None
+
+
+def chart_store(conn,uid,s):
+    with conn:
+        conn.execute('INSERT OR REPLACE INTO bot_chart_calendar_v2 VALUES(?,?)',(uid,json.dumps(s,ensure_ascii=False)))
+
+
+def chart_clear(conn,uid):
+    with conn: conn.execute('DELETE FROM bot_chart_calendar_v2 WHERE user_id=?',(uid,))
+
+
+def chart_new(conn,uid):
+    import secrets
+    with conn:
+        conn.execute('UPDATE bot_users SET contact_mode=0 WHERE user_id=?',(uid,))
+        conn.execute('DELETE FROM bot_admin_reply_state_v4 WHERE admin_id=?',(uid,))
+    s={'token':secrets.token_hex(4),'step':'symbol'}
+    chart_store(conn,uid,s); return s
+
+
+def chart_allowed(conn,uid):
+    r=conn.execute('SELECT blocked FROM bot_users WHERE user_id=?',(uid,)).fetchone()
+    return bool(r and not r[0])
+
+
+def chart_screen(conn,uid,s,mid=None):
+    # Rotate token for every screen so old keyboard taps cannot mutate new choices.
+    import secrets
+    s['token']=secrets.token_hex(4)
+    chart_store(conn,uid,s)
+    step=s['step']; today=tehran_now().date(); jy,jm,jd=map(int,jalali_date(today).split('/'))
+    def b(label,action): return {'text':str(label),'callback_data':f"p:cc:{s['token']}:{action}"}
+    def grid(items,n): return [items[i:i+n] for i in range(0,len(items),n)]
+    def fmt(v): return fa_num(jalali_date(datetime.strptime(v,'%Y%m%d')))
+    title='📊 نمودار سهم | '+s.get('symbol','انتخاب نماد')
+    if step=='symbol':
+        title+='\nنماد را انتخاب کنید؛ برای سایر نمادها نام دقیق را ارسال کنید.'
+        rows=grid([b(x,f's{i}') for i,x in enumerate(SYMBOLS)],3)
+        rows.append([b('🔎 سایر نمادها','other')])
+    elif step=='other':
+        title+='\nنام دقیق یا شناسه عددی نماد را ارسال کنید.'; rows=[[b('بازگشت','symbols')]]
+    elif step=='period':
+        title+='\nبازه زمانی را انتخاب کنید.'
+        rows=[[b('امروز','q1'),b('۳۰ روزه','q30'),b('۹۰ روزه','q90')], [b('یک‌ساله','y1'),b('۳ ساله','y3'),b('۵ ساله','y5')],[b('۱۰ ساله','y10'),b('یک روز دلخواه','single')],[b('بازه دلخواه (از – تا)','custom')],[b('تغییر نماد','symbols')]]
+    elif step in ('year','month','day'):
+        end=s['phase']=='end'; lower=datetime.strptime(s['first'],'%Y%m%d').date() if end else chart_date(1300,1,1)
+        ly,lm,ld=map(int,jalali_date(lower).split('/'))
+        title+='\n'+('تاریخ پایان' if end else 'تاریخ شروع' if s['range']=='custom' else 'تاریخ موردنظر')
+        if end: title+=' | از '+fmt(s['first'])
+        if step=='year':
+            top=max(ly,min(jy,int(s.get('top',jy))))
+            bottom=max(ly,top-11)
+            rows=grid([b(fa_num(y),f'Y{y}') for y in range(top,bottom-1,-1)],3)
+            nav=[]
+            if bottom>ly: nav.append(b('◀ سال‌های قبل',f'P{bottom-1}'))
+            if top<jy: nav.append(b('سال‌های بعد ▶',f'P{min(jy,top+12)}'))
+            if nav: rows.append(nav)
+        elif step=='month':
+            y=s['year']; title+='\nسال '+fa_num(y)
+            rows=grid([b(name,f'M{i}') for i,name in enumerate(CHART_MONTHS,1) if (y,i)>=(ly,lm) and (y,i)<=(jy,jm)],3)
+            rows.append([b('تغییر سال','backyear')])
+        else:
+            y,m=s['year'],s['month']; title+='\n'+CHART_MONTHS[m-1]+' '+fa_num(y)
+            days=[]
+            for d in range(1,32):
+                try: dt=chart_date(y,m,d)
+                except ChartMessage: continue
+                if lower<=dt<=today: days.append(b(fa_num(d),f'D{d}'))
+            rows=grid(days,7); rows.append([b('تغییر ماه','backmonth')])
+        rows.append([b('انتخاب بازه دیگر','period')])
+    elif step=='mode':
+        title+=f"\nاز {fmt(s['first'])} تا {fmt(s['last'])}\nنوع قیمت را انتخاب کنید."
+        rows=[[b('تعدیل‌شده (پیشنهادی)','adj')],[b('تعدیل‌نشده (قیمت واقعی)','raw')],[b('تغییر تاریخ','period')]]
+    elif step=='intraday':
+        title+='\n'+fmt(s['first'])+' | نمودار پنج‌دقیقه‌ای با قیمت واقعی معاملات'
+        rows=[[b('رسم نمودار','raw')],[b('تغییر تاریخ','period')]]
+    else: return
+    rows.append([b('لغو / منوی اصلی','cancel')])
+    bot_present(uid,title,rows,mid)
+
+
+def chart_dates_set(conn,uid,s,first,last,mid=None):
+    if not first<=last<=tehran_now().date(): raise ChartMessage('بازه زمانی نامعتبر است.')
+    s.update(first=first.strftime('%Y%m%d'),last=last.strftime('%Y%m%d'),step='intraday' if first==last else 'mode')
+    chart_screen(conn,uid,s,mid)
+
+
+def chart_callback(conn,uid,data,mid,request_id):
+    if not chart_allowed(conn,uid): bot_send(uid,'دسترسی این حساب به نمودار بسته است.'); return
+    if data=='p:chart': chart_screen(conn,uid,chart_new(conn,uid),mid); return
+    parts=data.split(':',3)
+    s=chart_state(conn,uid)
+    if len(parts)!=4 or not s or parts[2]!=s['token']:
+        bot_send(uid,'این دکمه قدیمی است. از /chart دوباره شروع کنید.'); return
+    a=parts[3]; step=s['step']; today=tehran_now().date(); jy,jm,jd=map(int,jalali_date(today).split('/'))
+    try:
+        if a=='cancel': chart_clear(conn,uid); bot_welcome(conn,uid,mid); return
+        if a=='symbols': chart_screen(conn,uid,chart_new(conn,uid),mid); return
+        if a=='other' and step=='symbol': s['step']='other'
+        elif step=='symbol' and re.fullmatch(r's\d+',a) and int(a[1:])<len(SYMBOLS): s.update(symbol=SYMBOLS[int(a[1:])],step='period')
+        elif a=='period' and s.get('symbol'): s['step']='period'
+        elif step=='period' and a in ('q1','q30','q90'):
+            return chart_dates_set(conn,uid,s,today-timedelta(days=int(a[1:])-1),today,mid)
+        elif step=='period' and a in ('y1','y3','y5','y10'):
+            year=jy-int(a[1:]); day=jd
+            while day>0:
+                try: first=chart_date(year,jm,day); break
+                except ChartMessage: day-=1
+            return chart_dates_set(conn,uid,s,first,today,mid)
+        elif step=='period' and a in ('single','custom'): s.update(step='year',phase='start',range=a,top=jy)
+        elif step=='year' and re.fullmatch(r'P\d{4}',a): s['top']=int(a[1:])
+        elif step=='year' and re.fullmatch(r'Y\d{4}',a) and 1300<=int(a[1:])<=jy: s.update(step='month',year=int(a[1:]))
+        elif step=='month' and a=='backyear': s.update(step='year',top=s['year'])
+        elif step=='month' and re.fullmatch(r'M\d{1,2}',a) and 1<=int(a[1:])<=12: s.update(step='day',month=int(a[1:]))
+        elif step=='day' and a=='backmonth': s['step']='month'
+        elif step=='day' and re.fullmatch(r'D\d{1,2}',a):
+            dt=chart_date(s['year'],s['month'],int(a[1:]))
+            if dt>today: raise ChartMessage('تاریخ آینده مجاز نیست.')
+            if s['phase']=='end': return chart_dates_set(conn,uid,s,datetime.strptime(s['first'],'%Y%m%d').date(),dt,mid)
+            if s['range']=='single': return chart_dates_set(conn,uid,s,dt,dt,mid)
+            s.update(first=dt.strftime('%Y%m%d'),step='year',phase='end',top=jy)
+        elif (step=='mode' and a in ('adj','raw')) or (step=='intraday' and a=='raw'):
+            with conn:
+                added=conn.execute('INSERT OR IGNORE INTO bot_chart_jobs(user_id,request_id,symbol,first,last,created,mode) VALUES(?,?,?,?,?,?,?)',(uid,'cal:'+s['token'],s['symbol'],s['first'],s['last'],time.time(),a)).rowcount
+                conn.execute('DELETE FROM bot_chart_calendar_v2 WHERE user_id=?',(uid,))
+            if added: bot_present(uid,'درخواست نمودار '+s['symbol']+' ثبت شد.',[[{'text':'نمودار جدید','callback_data':'p:chart'},{'text':'منوی اصلی','callback_data':'p:menu:home'}]],mid)
+            return
+        else: raise ChartMessage('این انتخاب معتبر نیست؛ دوباره از منو استفاده کنید.')
+        chart_screen(conn,uid,s,mid)
+    except ChartMessage as exc: bot_send(uid,str(exc))
+
+
+def chart_input(conn,uid,text,request_id,start=False):
+    if not chart_allowed(conn,uid): bot_send(uid,'دسترسی این حساب به نمودار بسته است.'); return
+    s=chart_new(conn,uid) if start else chart_state(conn,uid)
+    if not s: return
+    if not text: return chart_screen(conn,uid,s)
+    parts=text.translate(CHART_DIGITS).strip().split(maxsplit=1)
+    if not parts: return chart_screen(conn,uid,s)
+    if s['step'] in ('symbol','other'):
+        symbol=fa_normalize(parts[0].lstrip('#'))
+        if not re.fullmatch(r'(?:[آ-یA-Za-z][آ-یA-Za-z0-9]{0,23}|[0-9]{1,20})',symbol): bot_send(uid,'نام دقیق نماد را ارسال کنید.'); return
+        s.update(symbol=symbol,step='period'); chart_store(conn,uid,s)
+        if len(parts)==1: return chart_screen(conn,uid,s)
+        text=parts[1]
+    try:
+        first,last=chart_parse_dates(text,tehran_now().date()); chart_dates_set(conn,uid,s,first,last)
+    except ChartMessage as exc: bot_send(uid,str(exc)); chart_screen(conn,uid,s)
+
+
+def _chart_instrument_uncached(name):
+    if name in FIXED_INSCODES: return name,FIXED_INSCODES[name]
+    if re.fullmatch(r'[0-9]{1,20}',name):
+        data=api_get(f'Instrument/GetInstrumentInfo/{name}',name,'ChartInstrument')
+        row=(data or {}).get('instrumentInfo') if isinstance(data,dict) else None
+        if not row or str(row.get('insCode'))!=name or not row.get('lVal18AFC'): raise ChartMessage('شناسه نماد تأیید نشد.')
+        return str(row['lVal18AFC']).strip(),name
+    payload=api_get('Instrument/GetInstrumentSearch/'+requests.utils.quote(name,safe=''),name,'ChartSearch')
+    candidates=history_list(payload,'instrumentSearch')
+    exact={str(r['insCode']):r for r in candidates if str(r.get('insCode','')).isdigit() and fa_normalize(r.get('lVal18AFC'))==fa_normalize(name)}
+    if not exact: raise ChartMessage('نماد پیدا نشد؛ نام دقیق را ارسال کنید.')
+    if len(exact)>1: raise ChartMessage('چند سابقه پیدا شد. شناسه موردنظر را وارد کنید:\n'+'\n'.join(f"{r.get('lVal30') or name} | {code}" for code,r in exact.items()))
+    code,row=next(iter(exact.items())); return str(row['lVal18AFC']).strip(),code
+
+
+def chart_instrument(name,conn=None):
+    if name in FIXED_INSCODES or conn is None: return _chart_instrument_uncached(name)
+    # A name may be reused after a listing change; do not keep mappings forever.
+    key=fa_normalize(name)
+    # Preserve the specific error/ambiguous-name result from the original resolver.
+    cached,stamp,_=chart_cache_read(conn,'instrument',key)
+    if cached is not None and 0<=time.time()-stamp<86400:
+        return tuple(cached)
+    result=_chart_instrument_uncached(name)
+    chart_cache_save(conn,'instrument',key,result,time.time())
+    return result
+
+
+def chart_daily(conn,symbol,code,first,last,today):
+    start,end=(int(d.strftime('%Y%m%d')) for d in (first,last)); rows={}; notes=[]
+    def add(day,price,volume):
+        price,volume=history_number(price),history_number(volume)
+        if start<=day<=end and price and volume: rows[day]=(price,int(volume))
+    try:
+        daily,stamp,stale=chart_full_source(conn,symbol,code,'raw',allow_stale=True)
+        if stale: notes.append('تاریخچه خام از حافظه؛ آخرین دریافت '+chart_cache_date(stamp)+'؛ ممکن است ناقص یا قدیمی باشد.')
+    except ChartMessage: daily=None
+    if daily is None: notes.append('تاریخچه رسمی خام دریافت نشد؛ پوشش داده ذخیره‌شده ممکن است ناقص باشد.')
+    else:
+        for r in daily:
+            if str(r.get('insCode') or code)==code: add(history_day(r,'dEven'),r.get('pClosing'),r.get('qTotTran5J'))
+    saved=0
+    for r in conn.execute('SELECT date,pclosing,volume FROM daily WHERE inscode=? AND date BETWEEN ? AND ?',(code,start,end)):
+        if r['date'] not in rows: add(*r); saved+=int(r['date'] in rows)
+    if saved: notes.append('بخشی از جلسات از داده ذخیره‌شده همین نماد تکمیل شد.')
+    latest_session=False
+    if last==today:
+        def live_load():
+            data=api_get(f'ClosingPrice/GetClosingPriceInfo/{code}',symbol,'ChartLatest',allow_fail=False)
+            row=data.get('closingPriceInfo') if isinstance(data,dict) else None
+            if not isinstance(row,dict) or str(row.get('insCode') or code)!=str(code) or not history_day(row,'dEven'):
+                raise ValueError('Invalid live data')
+            return data
+        try:
+            live,live_stamp,live_stale=chart_cache_fetch(conn,'live',code,live_load,
+                lambda data,stamp,now:0<=now-stamp<120 and chart_cache_epoch('raw',stamp)==chart_cache_epoch('raw',now),True)
+            if live_stale: notes.append('آخرین تابلو از حافظه است؛ به‌روزرسانی زنده موفق نبود.')
+        except ChartMessage: live=None; live_stale=True
+        current=live.get('closingPriceInfo') if isinstance(live,dict) else None
+        if isinstance(current,dict) and str(current.get('insCode') or code)==code and to_int(current.get('dEven'))==end:
+            latest_session=True
+            if end not in rows or (history_number(current.get('qTotTran5J')) or 0)>=rows[end][1]:
+                add(end,current.get('pClosing'),current.get('qTotTran5J'))
+        elif end not in rows: notes.append('آمار امروز تأیید نشد.')
+    if latest_session and end in rows: notes.append('آمار امروز تا آخرین به‌روزرسانی تابلو است؛ حافظه لحظه‌ای حداکثر دو دقیقه اعتبار دارد.')
+    return rows,notes,latest_session
+
+
+def chart_adjusted(code,daily,first,last,conn=None,symbol=""):
+    # Use a single official adjusted series (same adjustment basis across all dates).
+    # Keep one coherent adjustment basis; a stale series is explicitly dated.
+    stale=False; stamp=0
+    try:
+        if conn is None: source=project_adjusted_chart(code)
+        else: source,stamp,stale=chart_full_source(conn,symbol,code,'adjusted',True)
+    except Exception: raise ChartMessage('قیمت تعدیل‌شده رسمی دریافت نشد. بعداً دوباره تلاش کنید؛ قیمت خام جایگزین نشده است.')
+    start,end=(int(d.strftime('%Y%m%d')) for d in (first,last))
+    official={}
+    for r in source:
+        day=history_day(r,'dEven'); p=history_number(r.get('AdjClose'))
+        if start<=day<=end and p and day in daily: official[day]=(p,daily[day][1])
+    if not official: raise ChartMessage('در بازه انتخابی داده مشترک معتبر قیمت تعدیل‌شده و حجم واقعی پیدا نشد.')
+    notes=[]
+    if stale: notes.append('مبنای تعدیل ذخیره‌شده مربوط به '+chart_cache_date(stamp)+' است؛ تعدیلات جدید ممکن است اعمال نشده باشند.')
+    missing=len(set(daily)-set(official))
+    if missing: notes.append(f'{fa_num(missing)} جلسه فاقد قیمت تعدیل‌شده معتبر بود و نمایش داده نشد؛ از جمله امروز اگر هنوز به‌روزرسانی نشده باشد.')
+    return official,notes
+
+
+def _chart_intraday_uncached(conn,symbol,code,day,official_volume,latest_session=False):
+    def trade_rows(payload,keys):
+        if isinstance(payload,list): return payload
+        if isinstance(payload,dict): return next((payload[k] for k in keys if isinstance(payload.get(k),list)),None)
+    payload=api_get(f'Trade/GetTradeHistory/{code}/{day}/false',symbol,'ChartDatedTrades')
+    rows=trade_rows(payload,('tradeHistory','trade'))
+    if not rows and latest_session:
+        recent=trade_rows(api_get(f'Trade/GetTradeIntraDay/{code}',symbol,'ChartTodayTrades'),('tradeIntraDay','trade'))
+        if recent: rows=recent
+    trades={}; cancelled=set()
+    for index,r in enumerate(rows or ()):
+        if not isinstance(r,dict) or str(r.get('insCode') or code)!=code or to_int(r.get('dEven') or day)!=day: continue
+        seq=to_int(r.get('nTran'),0); key=seq if seq>0 else -(index+1)
+        if str(r.get('canceled',0)).lower() in ('1','true'): cancelled.add(key); continue
+        clock=to_int(r.get('hEven')); price,volume=history_number(r.get('pTran')),history_number(r.get('qTitTran'))
+        if clock>0 and format_time(clock) and price and volume: trades[key]=(clock,seq or index,price,int(volume))
+    buckets={}
+    def add(clock,price,volume):
+        minute=minute_of_day(clock)//5*5; buckets[minute]=(price,volume+buckets.get(minute,(0,0))[1])
+    for clock,seq,price,volume in sorted(t for key,t in trades.items() if key not in cancelled): add(clock,price,volume)
+    note='دریافت ریزمعاملات از منبع ممکن نشد.' if rows is None else ''
+    if not buckets and FIXED_INSCODES.get(symbol)==code:
+        previous=None
+        for r in get_intraday_snapshots(conn,symbol,day):
+            clock=r['heven']; minute=minute_of_day(clock); volume,price=history_number(r['cum_volume']),history_number(r['last_price'])
+            if volume is None or not price: continue
+            if previous:
+                prev_min,prev_volume=previous
+                if 0<=minute-prev_min<=5 and volume>prev_volume and (minute//5==prev_min//5 or minute==prev_min+1): add(clock,price,int(volume-prev_volume))
+            previous=minute,volume
+        if buckets: note='داده نمونه‌برداری‌شده بات؛ حجم فقط در فاصله‌های قابل‌اندازه‌گیری نمایش داده شده است.'
+    observed=sum(v for _,v in buckets.values())
+    if official_volume and observed>official_volume*1.005: return {},'حجم ریزمعاملات با حجم رسمی سازگار نبود.'
+    if buckets and official_volume: note+=f"\nپوشش حجم رسمی: {fa_num(f'{100*observed/official_volume:.1f}')}٪"
+    elif buckets: note+='\nحجم رسمی برای مقایسه در دسترس نیست.'
+    return buckets,note.strip()
+
+
+def chart_intraday(conn,symbol,code,day,official_volume,latest_session=False):
+    key=f'{code}:{day}'
+    today=int(tehran_now().strftime('%Y%m%d'))
+    def complete(data):
+        return bool(official_volume and data['buckets'] and data.get('source_complete') and
+                    sum(v for p,v in data['buckets'].values())==official_volume)
+    def fresh(data,stamp,now):
+        age=now-stamp
+        if not 0<=age: return False
+        if day<today and complete(data): return True
+        if day<today: return age<900 and data.get('official_volume')==official_volume
+        return age<120 and data.get('official_volume')==official_volume
+    def load():
+        buckets,note=_chart_intraday_uncached(conn,symbol,code,day,official_volume,latest_session)
+        if not buckets: raise ChartMessage(note or 'ریزمعاملات معتبر موجود نیست.')
+        return {'buckets':buckets,'note':note,'official_volume':official_volume,
+                'source_complete':'نمونه‌برداری' not in note and bool(official_volume) and sum(v for p,v in buckets.values())==official_volume}
+    try:
+        data,stamp,stale=chart_cache_fetch(conn,'intraday',key,load,fresh,True)
+    except ChartMessage as exc: return {},str(exc)
+    buckets={int(k):tuple(v) for k,v in data['buckets'].items()}
+    observed=sum(v for _,v in buckets.values())
+    if official_volume and observed>official_volume*1.005: return {},'حجم ذخیره‌شده با حجم رسمی سازگار نیست.'
+    # Do not repeat a coverage percentage calculated for a different official total.
+    note='\n'.join(x for x in data['note'].splitlines() if not x.startswith('پوشش حجم رسمی:') and x!='حجم رسمی برای مقایسه در دسترس نیست.')
+    if official_volume: note+=f"\nپوشش حجم رسمی: {fa_num(f'{100*observed/official_volume:.1f}')}٪"
+    else: note+='\nحجم رسمی برای مقایسه در دسترس نیست.'
+    if stale: note+='\nریزمعاملات از حافظه؛ دریافت جدید موفق نبود.'
+    return buckets,note.strip()
+
+
+def chart_png(points,intraday,symbol,period,mode='raw'):
+    from io import BytesIO
+    from PIL import Image,ImageDraw,ImageFont,features
+    image=Image.new('RGB',(1080,620),'#ffffff'); draw=ImageDraw.Draw(image)
+    try: font=ImageFont.truetype('DejaVuSans.ttf',20); persian=features.check_feature('raqm')
+    except OSError: font=ImageFont.load_default(); persian=False
+    ink,grid,price_ink,vol_ink='#26394a','#dce5ea','#11655f','#568ba8'
+    left,right,top,base=134,984,64,340; vtop,vbase=421,530
+    xmin,xmax=points[0][0],points[-1][0]
+    def xpos(x): return (left+right)//2 if xmin==xmax else round(left+(right-left)*(x-xmin)/(xmax-xmin))
+    prices=[p for _,_,p,_ in points]; low,high=min(prices),max(prices); pad=max((high-low)*.08,high*.0005,1); low,high=max(0,low-pad),high+pad
+    vmax=max(v for _,_,_,v in points)
+    def txt(x,y,s,anchor='lm'): draw.text((x,y),s,font=font,fill=ink,anchor=anchor)
+    if persian:
+        txt(left,28,'آخرین معامله (ریال)' if intraday else 'قیمت تعدیل‌شده (ریال)' if mode=='adj' else 'قیمت تعدیل‌نشده (ریال)')
+        txt(left,390,'حجم معاملات (سهم)'); draw.text((right,28),f'{symbol} | {period}',font=font,fill=ink,anchor='rm',direction='rtl')
+    else:
+        txt(left,28,('Last trade' if intraday else 'Adjusted close' if mode=='adj' else 'Raw close')+' / IRR'); txt(left,390,'Volume / shares'); txt(right,28,period.translate(CHART_DIGITS).replace('تا','-'),'rm')
+    for i in range(5):
+        y=round(top+(base-top)*i/4); draw.line((left,y,right,y),fill=grid); txt(left-10,y,f'{high-(high-low)*i/4:,.0f}','rm')
+    for frac in (0,.5,1):
+        v=vmax*frac; y=round(vbase-(vbase-vtop)*frac); label=f'{v/1e9:.2g}B' if v>=1e9 else f'{v/1e6:.3g}M' if v>=1e6 else f'{v/1e3:.3g}K' if v>=1e3 else f'{v:.0f}'
+        draw.line((left,y,right,y),fill=grid); txt(left-10,y,label,'rm')
+    width=max(1,min(18,int((5 if intraday else 1)*(right-left)/max(1,xmax-xmin)*.70))); previous=None
+    for pos,label,price,vol in points:
+        x,y=xpos(pos),round(base-(price-low)/(high-low)*(base-top)); draw.rectangle((x-width//2,round(vbase-(vbase-vtop)*vol/max(1,vmax)),x+(width-1)//2,vbase),fill=vol_ink)
+        if previous and (not intraday or pos-previous[0]<=5): draw.line((previous[1],previous[2],x,y),fill=price_ink,width=3)
+        if len(points)<90 or not previous or (intraday and pos-previous[0]>5): draw.ellipse((x-3,y-3,x+3,y+3),fill=price_ink)
+        previous=pos,x,y
+    last_tick=-1000
+    for i,(pos,label,_,_) in enumerate(points):
+        x=xpos(pos)
+        if (i in (0,len(points)-1) or (x-last_tick>=170 and right-x>=160)) and x-last_tick>=95: txt(x,563,label,'mm'); last_tick=x
+    txt(right,601,('ساعت تهران' if intraday else 'تاریخ شمسی | جلسات معاملاتی') if persian else ('Tehran time' if intraday else 'Solar Hijri / trading sessions'),'rm')
+    out=BytesIO(); image.save(out,format='PNG'); return out.getvalue()
+
+
+def chart_reply(conn,job):
+    symbol,code=chart_instrument(job['symbol'],conn); first,last=(datetime.strptime(job[k],'%Y%m%d').date() for k in ('first','last')); intraday=first==last; mode=job['mode']
+    a,b=(fa_num(jalali_date(d)) for d in (first,last)); period=a if intraday else f'{a} تا {b}'; title=f'📊 {symbol} | {period}'
+    daily,notes,latest=chart_daily(conn,symbol,code,first,last,tehran_now().date())
+    if intraday:
+        day=int(job['first']); price,volume=daily.get(day,(None,None)); buckets,note=chart_intraday(conn,symbol,code,day,volume,latest)
+        if note: notes.append(note)
+        if not buckets: return None,'\n'.join([title,'نمودار پنج‌دقیقه‌ای معتبر در دسترس نیست.']+notes)
+        points=[(m,f'{m//60:02d}:{m%60:02d}',p,v) for m,(p,v) in sorted(buckets.items())]; subtitle='بالا: قیمت واقعی آخرین معامله در هر ۵ دقیقه (ریال)\nپایین: حجم همان ۵ دقیقه (سهم)'
+    else:
+        if mode=='adj': daily,extra=chart_adjusted(code,daily,first,last,conn,symbol); notes+=extra
+        if not daily: return None,'\n'.join([title,'داده روزانه معتبر پیدا نشد.']+notes)
+        points=[(i,jalali_date(datetime.strptime(str(day),'%Y%m%d')),p,v) for i,(day,(p,v)) in enumerate(sorted(daily.items()))]
+        subtitle=f"بالا: قیمت پایانی {'تعدیل‌شده رسمی' if mode=='adj' else 'تعدیل‌نشده'} (ریال)\nپایین: حجم واقعی روزانه (سهم) | {fa_num(len(points))} جلسه"
+        notes.append('پوشش واقعی: '+fa_num(points[0][1])+' تا '+fa_num(points[-1][1]))
+    return chart_png(points,intraday,symbol,period,mode),'\n'.join([title,subtitle]+notes)
+
+
+def chart_send_photo(uid,photo,caption):
+    try:
+        with telegram_session() as session:
+            res=session.post(f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto',data={'chat_id':str(uid),'caption':caption[:1024]},files={'photo':('chart.png',photo,'image/png')},timeout=30)
+            return res.ok and res.json().get('ok')
+    except (ValueError,requests.RequestException): return False
+
+
+def bot_chart_worker(stop):
+    conn=connect_db()
+    try:
+        while not stop.is_set():
+            try:
+                job=conn.execute('SELECT * FROM bot_chart_jobs WHERE done=0 AND retry_after<=? ORDER BY rowid LIMIT 1',(time.time(),)).fetchone()
+                if not job: stop.wait(1); continue
+                reset_api_status()
+                uid=job['user_id']
+                if not chart_allowed(conn,uid): delivered=True
+                else:
+                    try: photo,caption=chart_reply(conn,job)
+                    except ChartMessage as exc: photo,caption=None,str(exc)
+                    except Exception as exc: print('Private chart failed:',type(exc).__name__); photo,caption=None,'دریافت یا رسم نمودار ممکن نشد. دوباره از /chart تلاش کنید.'
+                    if stop.is_set(): break
+                    if not chart_allowed(conn,uid): delivered=True
+                    elif photo:
+                        delivered=chart_send_photo(uid,photo,caption)
+                        if not delivered and job['attempts']>=2: delivered=bot_send(uid,'ارسال تصویر موفق نبود. /chart را دوباره بزنید.')
+                    else: delivered=bot_send(uid,caption)
+                with conn:
+                    attempts=job['attempts']+1
+                    conn.execute('UPDATE bot_chart_jobs SET done=?,attempts=?,retry_after=? WHERE user_id=? AND request_id=?',(int(bool(delivered) or attempts>=3),attempts,time.time()+15*attempts,uid,job['request_id']))
+                    conn.execute('DELETE FROM bot_chart_jobs WHERE done=1 AND created<?',(time.time()-172800,))
+            except Exception as exc: conn.rollback(); print('Chart worker:',type(exc).__name__); stop.wait(2)
+    finally: conn.close()
+
+
 def bot_callback(conn, callback):
     actor = callback.get("from") or {}
     msg = callback.get("message") or {}
     if str(callback.get("data", "")).startswith("a:"):
+        if bot_is_admin(actor.get("id")): chart_clear(conn,int(actor["id"]))
         bot_admin_callback(conn, callback)
         return
     if (msg.get("chat") or {}).get("type") != "private":
@@ -5996,6 +6520,9 @@ def bot_callback(conn, callback):
     data = str(callback.get("data") or "")
     menu_id = msg.get("message_id")
     bot_api("answerCallbackQuery", {"callback_query_id": callback.get("id")})
+    if data == "p:chart" or data.startswith("p:cc:"):
+        chart_callback(conn,uid,data,menu_id,str(callback.get("id") or "")); return
+    chart_clear(conn,uid)
     if data == "p:member":
         bot_welcome(conn, uid, menu_id, force_check=True)
     elif data == "p:menu:home":
@@ -6263,9 +6790,20 @@ def bot_handle_message(conn, msg, live_data=None, report_state=None):
     uid = bot_user_upsert(conn, msg.get("from") or {})
     if not uid:
         return
+    text = str(msg.get("text") or "").strip()
+    if text.startswith("/") and text.split(None,1)[0].split("@",1)[0].lower()=="/chart":
+        chart_input(conn,uid,text.split(None,1)[1] if len(text.split(None,1))>1 else "",str(msg.get("message_id") or ""),start=True); return
+    if chart_state(conn,uid):
+        if text.startswith("/"):
+            chart_clear(conn,uid)
+            if text.split(None,1)[0].split("@",1)[0].lower()=="/cancel":
+                bot_welcome(conn,uid); return
+        elif text:
+            chart_input(conn,uid,text,str(msg.get("message_id") or "")); return
+        else:
+            bot_send(uid,"برای نمودار از دکمه‌ها استفاده کنید یا /cancel را بزنید."); return
     if bot_admin_reply(conn, uid, msg):
         return
-    text = str(msg.get("text") or "").strip()
     command = text.split(None, 1)[0].split("@", 1)[0].lower() if text.startswith("/") else ""
     args = text.split(None, 1)[1].strip() if " " in text else ""
     if bot_is_admin(uid):
@@ -6573,7 +7111,8 @@ def bot_launch_workers(stop_event, runtime):
                                 name="nabz-private-commands"),
                threading.Thread(target=bot_personal_delivery_worker, args=(stop_event,), daemon=True,
                                 name="nabz-private-alerts"),
-               threading.Thread(target=bot_management_worker,args=(stop_event,),daemon=True,name="nabz-management")]
+               threading.Thread(target=bot_management_worker,args=(stop_event,),daemon=True,name="nabz-management"),
+               threading.Thread(target=bot_chart_worker,args=(stop_event,),daemon=True,name="nabz-private-charts")]
     for thread in threads:
         thread.start()
     return threads
