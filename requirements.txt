@@ -2,3 +2,4 @@ requests
 pandas
 openpyxl
 numpy
+Pillow
