@@ -15,21 +15,31 @@ import zipfile
 ROOT = Path(os.environ.get('NABZ_DATA_DIR', 'runtime')).resolve()
 DB = 'TSETMC_LOCAL_HISTORY.db'
 REPORT = re.compile(r'TSETMC_(FINAL|HEAVY|LIVE)_(\d{8})_(\d{4,6})\.xlsx')
-SLOTS = ((4,0),(9,25),(14,0))  # Tehran: 07:30, 12:55, 17:30
-CLOSE = (18,30)  # Tehran: 22:00
+# UTC daily handoffs: Tehran 03:17, 07:37, 12:55, 17:47, 22:37.
+SLOTS = ((4,7),(9,25),(14,17),(19,7),(23,47))
 
 
 def deadline(now):
     assert now.tzinfo is not None
     now = now.astimezone(dt.timezone.utc)
-    starts = [dt.datetime.combine(now.date(), dt.time(h,m), dt.timezone.utc) for h,m in SLOTS]
-    close = dt.datetime.combine(now.date(), dt.time(*CLOSE), dt.timezone.utc)
-    # Thursday/Friday and overnight remain closed.
-    if now.weekday() in (3,4): return None
-    # Never extend a late or manual run into the overnight closed period.
-    if not starts[0] <= now < close:
-        return None
-    return next(t for t in [*starts[1:], close] if t > now)
+    for offset in (0,1):
+        day = now.date() + dt.timedelta(days=offset)
+        for h,m in SLOTS:
+            boundary = dt.datetime.combine(day,dt.time(h,m),dt.timezone.utc)
+            if boundary > now:
+                return boundary
+    raise AssertionError('No next handoff')
+
+
+def service_gate(manual):
+    """A manual /saveandstop persists across handoffs; explicit dispatch resumes."""
+    with closing(sqlite3.connect(ROOT/DB,timeout=30)) as conn:
+        if manual:
+            with conn:
+                conn.execute("DELETE FROM meta WHERE key=?",('v4_maintenance_pause',))
+            return True
+        row=conn.execute("SELECT value FROM meta WHERE key=?",('v4_maintenance_pause',)).fetchone()
+        return not (row and row[0]=='1')
 
 
 def seconds_remaining(now):
@@ -188,6 +198,7 @@ if __name__=='__main__':
     if action=='restore': restore()
     elif action=='seal': seal()
     elif action=='notify': notify_stop(os.environ.get('STATE_SAVED')=='success')
+    elif action=='gate': print('1' if service_gate(os.environ.get('GITHUB_EVENT_NAME')=='workflow_dispatch') else '0')
     elif action=='seconds':
         now=dt.datetime.now(dt.timezone.utc); print(seconds_remaining(now))
     else: raise SystemExit('Unknown command')
