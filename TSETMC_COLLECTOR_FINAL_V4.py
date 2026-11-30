@@ -151,7 +151,7 @@ PERSONAL_ALERT_MAX_AGE_SECONDS = max(60, int(os.getenv("PERSONAL_ALERT_MAX_AGE_S
 SNAPSHOT_SECONDS = max(15, int(os.getenv("SNAPSHOT_SECONDS", "30")))
 HEAVY_REFRESH_SECONDS = max(60, int(os.getenv("HEAVY_REFRESH_SECONDS", "300")))
 EXPORT_HISTORY_SHEETS = os.getenv("TSETMC_EXPORT_HISTORY", "0") == "1"
-COLLECTOR_VERSION = "2026-11-30.3-v4-persistent-chart-cache"
+COLLECTOR_VERSION = "2026-11-30.4-v4-chart-branding"
 ADMIN_INBOX_ID = os.getenv("TELEGRAM_ADMIN_INBOX_ID", "").strip()
 REPORT_DIR_OVERRIDE = os.getenv("NABZ_DATA_DIR", "").strip()
 REQUIRE_EXISTING_DB = os.getenv("NABZ_REQUIRE_EXISTING_DB", "0") == "1"
@@ -6448,7 +6448,28 @@ def chart_png(points,intraday,symbol,period,mode='raw'):
         x=xpos(pos)
         if (i in (0,len(points)-1) or (x-last_tick>=170 and right-x>=160)) and x-last_tick>=95: txt(x,563,label,'mm'); last_tick=x
     txt(right,601,('ساعت تهران' if intraday else 'تاریخ شمسی | جلسات معاملاتی') if persian else ('Tehran time' if intraday else 'Solar Hijri / trading sessions'),'rm')
+    # Keep the channel identity on the exported image, including forwarded/saved copies.
+    try: brand_font=ImageFont.truetype('DejaVuSans.ttf',17)
+    except OSError: brand_font=ImageFont.load_default()
+    draw.text((left,601),'@NabzTablo',font=brand_font,fill='#568096',anchor='lm')
     out=BytesIO(); image.save(out,format='PNG'); return out.getvalue()
+
+
+def chart_caption(symbol,period,intraday,mode,notes):
+    kind='پنج‌دقیقه‌ای' if intraday else 'تعدیل‌شده' if mode=='adj' else 'تعدیل‌نشده'
+    routine={
+        'بخشی از جلسات از داده ذخیره‌شده همین نماد تکمیل شد.',
+        'آمار امروز تا آخرین به‌روزرسانی تابلو است؛ حافظه لحظه‌ای حداکثر دو دقیقه اعتبار دارد.'
+    }
+    warnings=list(dict.fromkeys(line.strip() for note in notes for line in note.splitlines()
+                               if line.strip() and line.strip() not in routine))
+    heading=f'📊 {symbol} | نمودار {kind}\n{period}'
+    footer='نبض تابلو؛ رصد هوشمند معاملات بورس\n📡 @NabzTablo\n🤖 @tsetmc_monitor_mr_bot'
+    detail='\n'.join('⚠️ '+line for line in warnings)
+    # Reserve room for branding even with many source warnings (Telegram caption limit).
+    budget=980-len(heading)-len(footer)-4
+    if len(detail)>budget: detail=detail[:max(0,budget-1)]+'…'
+    return '\n\n'.join(part for part in (heading,detail,footer) if part)
 
 
 def chart_reply(conn,job):
@@ -6459,14 +6480,21 @@ def chart_reply(conn,job):
         day=int(job['first']); price,volume=daily.get(day,(None,None)); buckets,note=chart_intraday(conn,symbol,code,day,volume,latest)
         if note: notes.append(note)
         if not buckets: return None,'\n'.join([title,'نمودار پنج‌دقیقه‌ای معتبر در دسترس نیست.']+notes)
-        points=[(m,f'{m//60:02d}:{m%60:02d}',p,v) for m,(p,v) in sorted(buckets.items())]; subtitle='بالا: قیمت واقعی آخرین معامله در هر ۵ دقیقه (ریال)\nپایین: حجم همان ۵ دقیقه (سهم)'
+        # A complete intraday series needs no routine coverage explanation.
+        if volume and sum(v for _,v in buckets.values())==volume:
+            notes=['\n'.join(line for line in n.splitlines() if not line.startswith('پوشش حجم رسمی:')) for n in notes]
+        points=[(m,f'{m//60:02d}:{m%60:02d}',p,v) for m,(p,v) in sorted(buckets.items())]
     else:
         if mode=='adj': daily,extra=chart_adjusted(code,daily,first,last,conn,symbol); notes+=extra
         if not daily: return None,'\n'.join([title,'داده روزانه معتبر پیدا نشد.']+notes)
         points=[(i,jalali_date(datetime.strptime(str(day),'%Y%m%d')),p,v) for i,(day,(p,v)) in enumerate(sorted(daily.items()))]
-        subtitle=f"بالا: قیمت پایانی {'تعدیل‌شده رسمی' if mode=='adj' else 'تعدیل‌نشده'} (ریال)\nپایین: حجم واقعی روزانه (سهم) | {fa_num(len(points))} جلسه"
-        notes.append('پوشش واقعی: '+fa_num(points[0][1])+' تا '+fa_num(points[-1][1]))
-    return chart_png(points,intraday,symbol,period,mode),'\n'.join([title,subtitle]+notes)
+        # Ordinary non-trading days at either edge do not need a coverage notice.
+        actual_first=datetime.strptime(str(min(daily)),'%Y%m%d').date()
+        actual_last=datetime.strptime(str(max(daily)),'%Y%m%d').date()
+        if ((actual_first-first).days>7 or (last-actual_last).days>7 or
+                any('تأیید نشد' in n or 'فاقد قیمت' in n or 'ناقص' in n or 'قدیمی' in n or 'تعدیلات جدید' in n for n in notes)):
+            notes.append('بازه دارای داده: '+fa_num(points[0][1])+' تا '+fa_num(points[-1][1]))
+    return chart_png(points,intraday,symbol,period,mode),chart_caption(symbol,period,intraday,mode,notes)
 
 
 def chart_send_photo(uid,photo,caption):
