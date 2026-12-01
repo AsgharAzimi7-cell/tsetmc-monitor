@@ -3,3 +3,4 @@ pandas
 openpyxl
 numpy
 Pillow
+cryptography>=44,<48
