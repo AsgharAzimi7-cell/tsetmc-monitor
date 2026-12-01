@@ -40,6 +40,18 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt
+      - name: Unlock private collector in runner temporary directory
+        env:
+          NABZ_CODE_KEY: ${{ secrets.NABZ_CODE_KEY }}
+        shell: bash
+        run: |
+          set -eu
+          umask 077
+          if [[ -f TSETMC_COLLECTOR_FINAL_V4.py ]]; then
+            echo 'Remove the old plaintext collector from the public repository first.'
+            exit 1
+          fi
+          python github_support/source_crypto.py open collector_source.enc "$RUNNER_TEMP/nabz-private"
       - name: Restore database and latest report
         id: restore
         env:
@@ -74,11 +86,15 @@ jobs:
           if [[ "$seconds" == 0 ]]; then echo "Handoff boundary; save restored state only"; exit 0; fi
           # SIGTERM requests graceful DB/worker shutdown. Hard limit is a last resort.
           set +e
-          timeout --signal=TERM --kill-after=480s "${seconds}s" python -u TSETMC_COLLECTOR_FINAL_V4.py
+          timeout --signal=TERM --kill-after=480s "${seconds}s" python -u "$RUNNER_TEMP/nabz-private/TSETMC_COLLECTOR_FINAL_V4.py"
           rc=$?
           set -e
           if [[ "$rc" == 124 ]]; then echo 'Scheduled handoff'; exit 0; fi
           exit "$rc"
+      - name: Remove temporary private source
+        if: always()
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/nabz-private"
       - name: Encrypt database and latest report
         id: seal
         if: "!cancelled() && steps.restore.outcome == 'success'"
