@@ -9,6 +9,12 @@ on:
     - cron: '17 14 * * *'
     - cron: '7 19 * * *'
     - cron: '47 23 * * *'
+    # One fallback trigger per handoff, ten minutes later; same serialized group.
+    - cron: '17 4 * * *'
+    - cron: '35 9 * * *'
+    - cron: '27 14 * * *'
+    - cron: '17 19 * * *'
+    - cron: '57 23 * * *'
   workflow_dispatch:
     inputs:
       migrate_v3:
@@ -84,13 +90,31 @@ jobs:
           seconds=$(python github_support/state.py seconds)
           echo "Time slice until next scheduled handoff: $seconds seconds"
           if [[ "$seconds" == 0 ]]; then echo "Handoff boundary; save restored state only"; exit 0; fi
-          # SIGTERM requests graceful DB/worker shutdown. Hard limit is a last resort.
-          set +e
-          timeout --signal=TERM --kill-after=480s "${seconds}s" python -u "$RUNNER_TEMP/nabz-private/TSETMC_COLLECTOR_FINAL_V4.py"
-          rc=$?
-          set -e
-          if [[ "$rc" == 124 ]]; then echo 'Scheduled handoff'; exit 0; fi
-          exit "$rc"
+          # Read-only health diagnostics, independent of encrypted collector source.
+          python -u github_support/health.py monitor --period 300 &
+          health_pid=$!
+          cleanup_health() { kill "$health_pid" 2>/dev/null || true; wait "$health_pid" 2>/dev/null || true; }
+          trap cleanup_health EXIT
+          # At most one restart after a process failure, inside the ORIGINAL time slice.
+          # Do not retry a manual maintenance stop or cross the next scheduled boundary.
+          end=$((SECONDS + seconds))
+          for attempt in 1 2; do
+            remaining=$((end - SECONDS))
+            if (( remaining <= 0 )); then echo 'Scheduled handoff'; exit 0; fi
+            set +e
+            timeout --signal=TERM --kill-after=480s "${remaining}s" python -u "$RUNNER_TEMP/nabz-private/TSETMC_COLLECTOR_FINAL_V4.py"
+            rc=$?
+            set -e
+            if [[ "$rc" == 124 ]]; then echo 'Scheduled handoff'; exit 0; fi
+            if [[ -f "$NABZ_DATA_DIR/.saveandstop" ]]; then echo 'Maintenance stop'; exit "$rc"; fi
+            if [[ "$(GITHUB_EVENT_NAME=schedule python github_support/state.py gate)" == 0 ]]; then echo 'Maintenance pause'; exit "$rc"; fi
+            if [[ "$rc" == 0 ]] && (( end - SECONDS <= 5 )); then echo 'Scheduled handoff'; exit 0; fi
+            echo "Collector exited early: rc=$rc attempt=$attempt"
+            if (( attempt == 2 || end - SECONDS <= 35 )); then
+              if [[ "$rc" == 0 ]]; then exit 1; else exit "$rc"; fi
+            fi
+            sleep 30
+          done
       - name: Remove temporary private source
         if: always()
         shell: bash
@@ -125,3 +149,10 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           STATE_SAVED: ${{ steps.save_state.outcome }}
         run: python github_support/state.py notify
+      - name: Notify admin of failed execution (best effort)
+        if: "!cancelled() && failure()"
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python github_support/health.py notify-failure
+        continue-on-error: true
