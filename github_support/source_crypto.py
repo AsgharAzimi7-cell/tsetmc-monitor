@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 MAGIC = b'NABZ-SOURCE-V1\x00'
 EXPECTED = {'TSETMC_COLLECTOR_FINAL_V4.py', 'TOPKISH_SHTABRIZ_HISTORY_20261201_225050.zip'}
 NEW_EXPECTED = EXPECTED | {'FIVE_SYMBOLS_HISTORY_20261204_133618.zip'}
+DEC05_EXPECTED = NEW_EXPECTED | {'FAZAR_SHARANOL_MOJ_FASOOJ_KAZAR_HISTORY_20261205_214444.zip'}
 MAX_MEMBER = 20 * 1024 * 1024
 
 
@@ -40,7 +41,7 @@ def unpack(payload, target):
     target = Path(target)
     with zipfile.ZipFile(io.BytesIO(payload)) as z:
         members = set(z.namelist())
-        if members not in (EXPECTED, NEW_EXPECTED) or len(z.infolist()) != len(members):
+        if members not in (EXPECTED, NEW_EXPECTED, DEC05_EXPECTED) or len(z.infolist()) != len(members):
             raise ValueError('Unexpected source package members')
         if any(i.file_size > MAX_MEMBER or i.is_dir() for i in z.infolist()):
             raise ValueError('Invalid source package size')
