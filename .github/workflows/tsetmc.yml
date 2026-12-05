@@ -46,6 +46,26 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt
+      - name: Install Amiri font for Persian flow charts
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -eu
+          if ! fc-list | grep -F 'Amiri:' >/dev/null; then
+            sudo apt-get install -y --no-install-recommends fonts-hosny-amiri || {
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends fonts-hosny-amiri
+            }
+          fi
+          python - <<'PYFONT'
+          from PIL import ImageFont, features
+          assert features.check_feature('raqm'), 'Pillow RAQM unavailable'
+          for name in ('Amiri-Regular.ttf', 'Amiri-Bold.ttf'):
+              font = ImageFont.truetype(name, 24)
+              assert font.getname()[0] == 'Amiri', font.getname()
+              print('Verified chart font:', font.getname())
+          PYFONT
       - name: Unlock private collector in runner temporary directory
         env:
           NABZ_CODE_KEY: ${{ secrets.NABZ_CODE_KEY }}
