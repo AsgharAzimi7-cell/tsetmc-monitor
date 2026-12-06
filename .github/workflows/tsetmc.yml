@@ -88,6 +88,7 @@ jobs:
       - name: Run collector and 24h bot (one time slice)
         id: service
         env:
+          GH_TOKEN: ${{ github.token }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
@@ -110,10 +111,26 @@ jobs:
           seconds=$(python github_support/state.py seconds)
           echo "Time slice until next scheduled handoff: $seconds seconds"
           if [[ "$seconds" == 0 ]]; then echo "Handoff boundary; save restored state only"; exit 0; fi
+          # Release is persistent; runner copy is disposable and never included in state.
+          export NABZ_ARCHIVE_ENC="$RUNNER_TEMP/nabz-history/nabz-market-history.enc"
+          mkdir -p "$(dirname "$NABZ_ARCHIVE_ENC")"
+          rm -f "$NABZ_ARCHIVE_ENC.failed"
+          (
+            if timeout 240s gh release download nabz-history-v1 --repo "$GITHUB_REPOSITORY" --pattern nabz-market-history.enc --output "$NABZ_ARCHIVE_ENC.part"; then
+              mv "$NABZ_ARCHIVE_ENC.part" "$NABZ_ARCHIVE_ENC"
+              echo 'Historical release downloaded'
+            else
+              rm -f "$NABZ_ARCHIVE_ENC.part"
+              touch "$NABZ_ARCHIVE_ENC.failed"
+              echo 'Historical release unavailable; own data remains active'
+            fi
+          ) &
+          archive_pid=$!
+          unset GH_TOKEN
           # Read-only health diagnostics, independent of encrypted collector source.
           python -u github_support/health.py monitor --period 300 &
           health_pid=$!
-          cleanup_health() { kill "$health_pid" 2>/dev/null || true; wait "$health_pid" 2>/dev/null || true; }
+          cleanup_health() { kill "$health_pid" "$archive_pid" 2>/dev/null || true; wait "$health_pid" 2>/dev/null || true; wait "$archive_pid" 2>/dev/null || true; }
           trap cleanup_health EXIT
           # At most one restart after a process failure, inside the ORIGINAL time slice.
           # Do not retry a manual maintenance stop or cross the next scheduled boundary.
@@ -138,7 +155,7 @@ jobs:
       - name: Remove temporary private source
         if: always()
         shell: bash
-        run: rm -rf -- "$RUNNER_TEMP/nabz-private"
+        run: rm -rf -- "$RUNNER_TEMP/nabz-private" "$RUNNER_TEMP/nabz-history"
       - name: Encrypt database and latest report
         id: seal
         if: "!cancelled() && steps.restore.outcome == 'success'"
