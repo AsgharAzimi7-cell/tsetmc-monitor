@@ -1,1 +1,55 @@
+name: NABZ Shadow Package Test
 
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependency
+        run: pip install cryptography
+
+      - name: Decrypt test package
+        env:
+          NABZ_CODE_KEY: ${{ secrets.NABZ_CODE_KEY }}
+        run: |
+          python github_support/source_crypto.py open collector_source_marketwide_20_50_test.enc "$RUNNER_TEMP/nabz-private-test"
+
+      - name: Verify source and history
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          python - <<'PY'
+          import os, zipfile
+          from pathlib import Path
+
+          d = Path(os.environ["RUNNER_TEMP"]) / "nabz-private-test"
+          expected = {
+              "TSETMC_COLLECTOR_FINAL_V4.py",
+              "TOPKISH_SHTABRIZ_HISTORY_20261201_225050.zip",
+              "FIVE_SYMBOLS_HISTORY_20261204_133618.zip",
+              "FAZAR_SHARANOL_MOJ_FASOOJ_KAZAR_HISTORY_20261205_214444.zip"
+          }
+          assert {p.name for p in d.iterdir()} == expected
+
+          source = d / "TSETMC_COLLECTOR_FINAL_V4.py"
+          compile(source.read_text(encoding="utf-8-sig"), str(source), "exec")
+          print("PYTHON_312_SYNTAX_OK")
+
+          for f in d.glob("*.zip"):
+              with zipfile.ZipFile(f) as z:
+                  assert z.testzip() is None
+              print(f.name, "OK")
+
+          print("ALL_CHECKS_PASSED")
+          PY
