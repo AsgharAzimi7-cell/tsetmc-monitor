@@ -92,6 +92,7 @@ jobs:
               "def seed_marketwide_history",
               "MARKET_HISTORY_ASYNC_V2 = True",
               "def poll_marketwide_history",
+              "MARKET_QUOTE_VALIDATION_V3 = True",
           )
           missing = [marker for marker in required_markers if marker not in source_text]
           if missing:
@@ -102,6 +103,7 @@ jobs:
           compile(source_text, str(source), "exec")
           print("PER_SYMBOL_HISTORY_SOURCE_OK")
           print("ASYNC_HISTORY_SOURCE_OK")
+          print("QUOTE_VALIDATION_SOURCE_OK")
 
           spec = importlib.util.spec_from_file_location("nabz_marketwide_history_shadow", source)
           module = importlib.util.module_from_spec(spec)
@@ -150,6 +152,7 @@ jobs:
                           "without_book_by_yval": dict(Counter(r["yVal"] for r in reference.values())),
                           "missing_by_yval": dict(Counter(reference[c]["yVal"] for c in missing)),
                           "missing_sample": [reference[c]["lVal18AFC"] for c in sorted(missing)[:30]],
+                          "raw_quote_schema": module._marketwatch_schema_audit(raw),
                       }, ensure_ascii=False))
               except Exception as exc:
                   print("UNIVERSE_AUDIT_NO_BOOK_FAILED", type(exc).__name__)
@@ -225,6 +228,8 @@ jobs:
               module.MARKET_WATCH_STATE["last_full_refresh"] = 0
               results = []
               starts = []
+              volume_advances = []
+              last_volumes = {}
               for i in range(11):
                   if not 9 * 3600 <= session_second() <= 12 * 3600 + 30 * 60:
                       raise RuntimeError("Trading session ended during live test")
@@ -235,12 +240,17 @@ jobs:
                   if result.get("mode") != "SHADOW" or not result.get("processed"):
                       raise RuntimeError("Live shadow cycle unavailable")
                   results.append(result)
+                  volumes = {c: module._market_quote_number(r.get("qTotTran5J"))
+                             for c, r in module.MARKET_WATCH_STATE["rows"].items()}
+                  volume_advances.append(sum(v is not None and last_volumes.get(c) is not None and v > last_volumes[c]
+                                             for c, v in volumes.items()))
+                  last_volumes = volumes
                   if i < 10:
                       time.sleep(max(0, 30 - (time.monotonic() - tick)))
 
               last = results[-1]
               print("FINAL_UNIVERSE", last["universe"])
-              for key in ("processed", "client_ready", "book_ready", "avg20_ready"):
+              for key in ("processed", "client_ready", "book_ready", "avg20_ready", "quote_ready", "client_signal_ready"):
                   print("FINAL_" + key.upper(), last[key], "/", last["universe"])
               print("CYCLE_SECONDS", [round(r["elapsed"], 2) for r in results])
               print("CYCLE_START_GAPS", [round(b-a, 2) for a,b in zip(starts,starts[1:])])
@@ -286,6 +296,51 @@ jobs:
               print("RULE6_STAGE_COUNTS", dict(stages))
               print("EXACT_DUPLICATE_SIGNAL_INTERVALS", len(repeated))
               print("SAME_FAMILY_OVERLAP_REVIEW", len(overlaps), overlaps[:10])
+              # Compare a few public quotes against the same per-symbol endpoint used by V4.
+              # Do this after timed cycles, once per symbol, without proxy rotation/retry.
+              rows = module.MARKET_WATCH_STATE["rows"]
+              wanted = {module.fa_normalize(x) for x in ("لابسا", "وسدید", "فاراک")}
+              candidates = [(code, row) for code, row in rows.items()
+                            if module.fa_normalize(row.get("lVal18AFC")) in wanted]
+              if not candidates:
+                  candidates = list(rows.items())[:3]
+              for code, row in candidates[:3]:
+                  try:
+                      response = module.tsetmc_session().get(
+                          module.BASE_URL + f"/ClosingPrice/GetClosingPriceInfo/{code}", timeout=5)
+                      if response.status_code != 200 or module.blocked_response(response.text):
+                          print("QUOTE_REFERENCE_UNAVAILABLE", row.get("lVal18AFC"), response.status_code)
+                          if response.status_code in (403, 429) or module.blocked_response(response.text):
+                              break
+                          continue
+                      payload = response.json()
+                      raw = payload.get("closingPriceInfo") if isinstance(payload, dict) else None
+                      if not isinstance(raw, dict):
+                          print("QUOTE_REFERENCE_UNAVAILABLE", row.get("lVal18AFC"), "schema")
+                          continue
+                      ref = module._marketwatch_normalize_row(raw)
+                      fields = ("dEven", "hEven", "pDrCotVal", "pClosing", "qTotTran5J", "qTotCap", "zTotTran")
+                      print("QUOTE_REFERENCE_COMPARE", json.dumps({
+                          "symbol": row.get("lVal18AFC"), "inscode": code,
+                          "marketwatch": {k: row.get(k) for k in fields},
+                          "single_symbol": {k: ref.get(k) for k in fields},
+                          "single_symbol_keys": sorted(raw),
+                          "note": "Reference sampled after timed cycles; intraday values can advance."}, ensure_ascii=False))
+                  except Exception as exc:
+                      print("QUOTE_REFERENCE_UNAVAILABLE", row.get("lVal18AFC"), type(exc).__name__)
+              # A green job must not be mistaken for a working trading-data feed.
+              coverage = [r["quote_ready"] / max(1, r["client_ready"]) for r in results if r["client_ready"]]
+              eligible = [r["client_signal_ready"] / max(1, r["client_ready"]) for r in results if r["client_ready"]]
+              print("QUOTE_VOLUME_ADVANCES_BY_CYCLE", volume_advances)
+              print("QUOTE_COVERAGE_BY_CYCLE", [round(x, 3) for x in coverage])
+              print("CLIENT_QUOTE_COVERAGE_BY_CYCLE", [round(x, 3) for x in eligible])
+              if len(eligible) != len(results) or min(eligible, default=0) < 0.90:
+                  raise RuntimeError("QUOTE_FEED_NOT_ACCEPTED: fewer than 90% of ready client rows have verified trade fields in at least one cycle; inspect raw schema and reference comparison")
+              if sum(volume_advances) == 0:
+                  raise RuntimeError("QUOTE_FEED_NOT_ACCEPTED: no volume advance during the timed live test")
+              if any(r["elapsed"] > 30 for r in results):
+                  raise RuntimeError("LIVE_CADENCE_NOT_ACCEPTED: at least one timed cycle exceeded 30 seconds")
+              print("QUOTE_FEED_ACCEPTANCE_OK")
               print("MARKETWIDE_SHADOW_TEST_COMPLETED")
           finally:
               conn.close()
