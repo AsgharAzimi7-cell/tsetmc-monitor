@@ -66,6 +66,8 @@ jobs:
           import sys
           import time
           import json
+          from collections import Counter
+          from urllib.parse import urlencode
           from pathlib import Path
 
           root = Path.cwd()
@@ -88,6 +90,8 @@ jobs:
               "MarketWide_DailyHistory_ByInsCode",
               "GetClosingPriceDailyList/{code}/50",
               "def seed_marketwide_history",
+              "MARKET_HISTORY_ASYNC_V2 = True",
+              "def poll_marketwide_history",
           )
           missing = [marker for marker in required_markers if marker not in source_text]
           if missing:
@@ -97,6 +101,7 @@ jobs:
               )
           compile(source_text, str(source), "exec")
           print("PER_SYMBOL_HISTORY_SOURCE_OK")
+          print("ASYNC_HISTORY_SOURCE_OK")
 
           spec = importlib.util.spec_from_file_location("nabz_marketwide_history_shadow", source)
           module = importlib.util.module_from_spec(spec)
@@ -121,6 +126,35 @@ jobs:
               if universe_count < 250:
                   raise RuntimeError("Market universe is incomplete")
 
+              # Compare the two CDN request variants, without mutating the live quote cache.
+              live_initial = dict(module.MARKET_WATCH_STATE["rows"])
+              try:
+                  params = {"market": 0, "industrialGroup": "", "showTraded": "false",
+                            "withBestLimits": "false", "hEven": 0, "RefID": 0}
+                  params.update({f"paperTypes[{i}]": i+1 for i in range(9)})
+                  payload = module.api_get(module.BASE_URL + "/ClosingPrice/GetMarketWatch?" + urlencode(params),
+                                           "MARKET", "MarketWatchUniverseAudit", allow_fail=True)
+                  raw = module.unwrap_list(payload, ("marketwatch",))
+                  rows = [module._marketwatch_normalize_row(r) for r in raw]
+                  reference = {r["insCode"]: r for r in rows if r.get("insCode") and r.get("lVal18AFC")
+                               and r.get("yVal") in module.MARKET_ORDINARY_YVALS}
+                  if not reference:
+                      print("UNIVERSE_AUDIT_NO_BOOK_UNAVAILABLE")
+                  else:
+                      missing = set(reference) - set(live_initial)
+                      print("UNIVERSE_AUDIT_NO_BOOK", json.dumps({
+                          "with_book": len(live_initial), "without_book": len(reference),
+                          "both": len(set(reference) & set(live_initial)),
+                          "only_without_book": len(missing),
+                          "only_with_book": len(set(live_initial) - set(reference)),
+                          "without_book_by_yval": dict(Counter(r["yVal"] for r in reference.values())),
+                          "missing_by_yval": dict(Counter(reference[c]["yVal"] for c in missing)),
+                          "missing_sample": [reference[c]["lVal18AFC"] for c in sorted(missing)[:30]],
+                      }, ensure_ascii=False))
+              except Exception as exc:
+                  print("UNIVERSE_AUDIT_NO_BOOK_FAILED", type(exc).__name__)
+              # Reference snapshot is diagnostic only: never create signals for absent rows.
+              before_rowid = conn.execute("SELECT COALESCE(MAX(rowid),0) FROM market_engine_events").fetchone()[0]
               before_events = conn.execute("SELECT COUNT(*) FROM market_engine_events").fetchone()[0]
               before_live = conn.execute("SELECT COUNT(*) FROM market_engine_events WHERE mode='live'").fetchone()[0]
               before_outbox = conn.execute("SELECT COUNT(*) FROM market_alert_outbox").fetchone()[0]
@@ -135,22 +169,22 @@ jobs:
               ).fetchall()
               target_day = int(latest_days[0][0]) if latest_days else 0
               latest_coverage = conn.execute(
-                  "SELECT COUNT(DISTINCT inscode) FROM daily WHERE symbol LIKE 'MKT:%' AND date=? AND volume>0",
+                  "SELECT COUNT(DISTINCT inscode) FROM daily WHERE symbol LIKE 'MKT:%' AND date=? AND volume>0 AND inscode IN (SELECT inscode FROM market_ordinary_universe WHERE active=1)",
                   (target_day,)
               ).fetchone()[0] if target_day else 0
               symbols_20 = conn.execute(
-                  "SELECT COUNT(*) FROM (SELECT inscode FROM daily WHERE symbol LIKE 'MKT:%' AND date<? AND volume>0 GROUP BY inscode HAVING COUNT(DISTINCT date)>=20)",
+                  "SELECT COUNT(*) FROM (SELECT inscode FROM daily WHERE symbol LIKE 'MKT:%' AND date<? AND volume>0 AND inscode IN (SELECT inscode FROM market_ordinary_universe WHERE active=1) GROUP BY inscode HAVING COUNT(DISTINCT date)>=20)",
                   (today,)
               ).fetchone()[0]
               symbols_50 = conn.execute(
-                  "SELECT COUNT(*) FROM (SELECT inscode FROM daily WHERE symbol LIKE 'MKT:%' AND date<? AND volume>0 GROUP BY inscode HAVING COUNT(DISTINCT date)>=50)",
+                  "SELECT COUNT(*) FROM (SELECT inscode FROM daily WHERE symbol LIKE 'MKT:%' AND date<? AND volume>0 AND inscode IN (SELECT inscode FROM market_ordinary_universe WHERE active=1) GROUP BY inscode HAVING COUNT(DISTINCT date)>=50)",
                   (today,)
               ).fetchone()[0]
               rows_saved = conn.execute(
                   "SELECT COUNT(*) FROM daily WHERE symbol LIKE 'MKT:%' AND volume>0"
               ).fetchone()[0]
               markers = conn.execute(
-                  "SELECT COUNT(*) FROM meta WHERE key LIKE 'marketwide_history_symbol:%'"
+                  "SELECT COUNT(*) FROM meta WHERE key LIKE 'marketwide_history_symbol:%' AND substr(key, instr(key, ':')+1) IN (SELECT inscode FROM market_ordinary_universe WHERE active=1)"
               ).fetchone()[0]
               done_days = conn.execute(
                   "SELECT COUNT(*) FROM market_history_sync WHERE status='done'"
@@ -219,6 +253,39 @@ jobs:
               print("OUTBOX_ROWS_ADDED", after_outbox-before_outbox)
               print("PERSONAL_OUTBOX_ROWS_ADDED", after_personal-before_personal)
               assert (after_live, after_outbox, after_personal) == (before_live, before_outbox, before_personal)
+              # Audit every event created in this run, not historical shadow events.
+              counts = Counter()
+              stages = Counter()
+              interval_seen = set()
+              repeated = []
+              prior_end = {}
+              overlaps = []
+              event_count = 0
+              for event in conn.execute("SELECT inscode,symbol,body FROM market_engine_events WHERE rowid>? AND mode='shadow' ORDER BY rowid", (before_rowid,)):
+                  body = json.loads(event["body"])
+                  event_count += 1
+                  for sig in body.get("signals", []):
+                      n, side = sig["number"], sig["side"]
+                      m = sig.get("metrics") or {}
+                      counts[str(n)] += 1
+                      if n == 6:
+                          stages[str(m.get("stage"))] += 1
+                      # Stage 20 and 50 are allowed to overlap within a volume episode.
+                      family = (event["inscode"], n, side, m.get("stage") if n == 6 else m.get("price") if n == 8 else None)
+                      interval = family + (sig["start"], sig["end"])
+                      if interval in interval_seen:
+                          repeated.append(interval)
+                      interval_seen.add(interval)
+                      if family in prior_end and sig["start"] < prior_end[family] - 0.001:
+                          overlaps.append(interval)
+                      prior_end[family] = max(prior_end.get(family, 0), sig["end"])
+                      print("SHADOW_SIGNAL", json.dumps({"symbol": event["symbol"], "number": n,
+                            "side": side, "start": sig["start"], "end": sig["end"], "metrics": m}, ensure_ascii=False))
+              print("EVENT_ROWS_AUDITED", event_count)
+              print("SIGNAL_COUNTS_BY_RULE", {str(n): counts[str(n)] for n in range(1,11)})
+              print("RULE6_STAGE_COUNTS", dict(stages))
+              print("EXACT_DUPLICATE_SIGNAL_INTERVALS", len(repeated))
+              print("SAME_FAMILY_OVERLAP_REVIEW", len(overlaps), overlaps[:10])
               print("MARKETWIDE_SHADOW_TEST_COMPLETED")
           finally:
               conn.close()
