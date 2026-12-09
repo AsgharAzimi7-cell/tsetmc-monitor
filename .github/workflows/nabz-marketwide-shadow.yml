@@ -44,10 +44,15 @@ jobs:
           MIGRATE_V3: "false"
         run: python github_support/state.py restore
 
-      - name: Run marketwide historical-only shadow sync
+      - name: Run marketwide history and live shadow cycles
         env:
           NABZ_DATA_DIR: ${{ github.workspace }}/runtime-shadow
           NABZ_REQUIRE_EXISTING_DB: "1"
+          NABZ_MARKETWIDE_ENABLED: "1"
+          NABZ_MARKETWIDE_LIVE: "0"
+          TELEGRAM_BOT_TOKEN: ""
+          TELEGRAM_CHAT_ID: ""
+          TELEGRAM_CHANNEL_ID: ""
           TSETMC_PROXY: ${{ secrets.TSETMC_PROXY }}
           TSETMC_PROXIES: ${{ secrets.TSETMC_PROXIES }}
           RUNNER_TEMP: ${{ runner.temp }}
@@ -59,6 +64,8 @@ jobs:
           import os
           import sqlite3
           import sys
+          import time
+          import json
           from pathlib import Path
 
           root = Path.cwd()
@@ -107,44 +114,21 @@ jobs:
                   raise RuntimeError(f"Insufficient baseline dates in restored DB: {baseline_dates}")
               print("RESTORED_DAILY_BASELINE_DATES", baseline_dates)
 
-              # Use the last persisted ordinary-share universe when available;
-              # otherwise fetch one full MarketWatch snapshot (also valid after close).
-              saved = conn.execute(
-                  "SELECT inscode,symbol,yval,flow FROM market_ordinary_universe WHERE active=1"
-              ).fetchall()
-              if len(saved) >= 250:
-                  module.MARKET_WATCH_STATE["rows"] = {
-                      str(r["inscode"]): {
-                          "insCode": str(r["inscode"]),
-                          "lVal18AFC": str(r["symbol"] or ""),
-                          "yVal": str(r["yval"] or ""),
-                          "flow": str(r["flow"] or ""),
-                      }
-                      for r in saved
-                  }
-                  print("UNIVERSE_SOURCE=RESTORED_DATABASE")
-              else:
-                  count, changed = module.refresh_marketwide_universe(conn)
-                  print("UNIVERSE_SOURCE=MARKETWATCH_REFRESH", "changed", changed)
-
-              universe = module.MARKET_WATCH_STATE.get("rows") or {}
-              universe_count = len(universe)
+              assert module.MARKET_WIDE_ENABLED and not module.MARKET_WIDE_LIVE
+              assert not module.TELEGRAM_BOT_TOKEN
+              universe_count, changed = module.refresh_marketwide_universe(conn)
               print("ORDINARY_SHARE_UNIVERSE", universe_count)
               if universe_count < 250:
-                  raise RuntimeError(f"Market universe is incomplete: {universe_count} symbols")
-
-              # This test invokes history retrieval only. It does not run the
-              # intraday signal engine and has no Telegram send step.
-              conn.execute("DELETE FROM daily WHERE symbol LIKE 'MKT:%'")
-              conn.execute("DELETE FROM meta WHERE key LIKE 'marketwide_history_symbol:%'")
-              conn.execute("DELETE FROM market_history_sync")
-              conn.commit()
+                  raise RuntimeError("Market universe is incomplete")
 
               before_events = conn.execute("SELECT COUNT(*) FROM market_engine_events").fetchone()[0]
+              before_live = conn.execute("SELECT COUNT(*) FROM market_engine_events WHERE mode='live'").fetchone()[0]
               before_outbox = conn.execute("SELECT COUNT(*) FROM market_alert_outbox").fetchone()[0]
-
+              before_personal = conn.execute("SELECT COUNT(*) FROM bot_personal_outbox").fetchone()[0]
+              started = time.monotonic()
               seeded_days = module.seed_marketwide_history(conn)
 
+              print("HISTORY_WARMUP_SECONDS", round(time.monotonic()-started, 1))
               latest_days = conn.execute(
                   "SELECT DISTINCT date FROM daily WHERE date < ? AND volume > 0 ORDER BY date DESC LIMIT 25",
                   (today,)
@@ -191,8 +175,51 @@ jobs:
               if symbols_20 < min(universe_count, max(50, int(universe_count * 0.60))):
                   raise RuntimeError("Fewer than 60% of ordinary shares have 20 valid sessions.")
 
-              print("NO_LIVE_SIGNALS_OR_TELEGRAM_MESSAGES")
-              print("MARKETWIDE_HISTORY_ONLY_TEST_PASSED")
+              print("HISTORY_WARMUP_OK", flush=True)
+
+              def session_second():
+                  n = module.tehran_now()
+                  return n.hour * 3600 + n.minute * 60 + n.second
+
+              if module.tehran_now().weekday() in (3, 4):
+                  raise RuntimeError("Not a scheduled trading weekday")
+              while session_second() < 9 * 3600:
+                  time.sleep(min(15, 9 * 3600 - session_second()))
+              if session_second() > 12 * 3600 + 24 * 60:
+                  raise RuntimeError("Not enough session time for live cycles")
+              # Refresh full quotes after historical warm-up, not stale auction quotes.
+              module.MARKET_WATCH_STATE["last_full_refresh"] = 0
+              results = []
+              starts = []
+              for i in range(11):
+                  if not 9 * 3600 <= session_second() <= 12 * 3600 + 30 * 60:
+                      raise RuntimeError("Trading session ended during live test")
+                  tick = time.monotonic()
+                  starts.append(tick)
+                  result = module.run_marketwide_engine_cycle(conn)
+                  print(f"SHADOW_CYCLE_{i+1}", result, flush=True)
+                  if result.get("mode") != "SHADOW" or not result.get("processed"):
+                      raise RuntimeError("Live shadow cycle unavailable")
+                  results.append(result)
+                  if i < 10:
+                      time.sleep(max(0, 30 - (time.monotonic() - tick)))
+
+              last = results[-1]
+              print("FINAL_UNIVERSE", last["universe"])
+              for key in ("processed", "client_ready", "book_ready", "avg20_ready"):
+                  print("FINAL_" + key.upper(), last[key], "/", last["universe"])
+              print("CYCLE_SECONDS", [round(r["elapsed"], 2) for r in results])
+              print("CYCLE_START_GAPS", [round(b-a, 2) for a,b in zip(starts,starts[1:])])
+              print("CYCLES_OVER_30S", sum(r["elapsed"] > 30 for r in results))
+              print("NEW_SHADOW_EVENTS", sum(r["events"] for r in results))
+              after_live = conn.execute("SELECT COUNT(*) FROM market_engine_events WHERE mode='live'").fetchone()[0]
+              after_outbox = conn.execute("SELECT COUNT(*) FROM market_alert_outbox").fetchone()[0]
+              after_personal = conn.execute("SELECT COUNT(*) FROM bot_personal_outbox").fetchone()[0]
+              print("NEW_LIVE_EVENTS", after_live-before_live)
+              print("OUTBOX_ROWS_ADDED", after_outbox-before_outbox)
+              print("PERSONAL_OUTBOX_ROWS_ADDED", after_personal-before_personal)
+              assert (after_live, after_outbox, after_personal) == (before_live, before_outbox, before_personal)
+              print("MARKETWIDE_SHADOW_TEST_COMPLETED")
           finally:
               conn.close()
           PY
