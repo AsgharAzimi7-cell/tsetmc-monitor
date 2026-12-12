@@ -26,7 +26,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install -r requirements.txt "requests[socks]"
 
       - name: Decrypt marketwide test source
         env:
@@ -44,6 +44,14 @@ jobs:
           MIGRATE_V3: "false"
         run: python github_support/state.py restore
 
+      - name: Restore independent public Shadow history cache
+        uses: actions/cache/restore@v4
+        with:
+          path: runtime-shadow-history/public-history-v1.json
+          key: nabz-shadow-public-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            nabz-shadow-public-history-v1-
+
       - name: Run marketwide history and live shadow cycles
         env:
           NABZ_DATA_DIR: ${{ github.workspace }}/runtime-shadow
@@ -55,6 +63,7 @@ jobs:
           TELEGRAM_CHANNEL_ID: ""
           TSETMC_PROXY: ${{ secrets.TSETMC_PROXY }}
           TSETMC_PROXIES: ${{ secrets.TSETMC_PROXIES }}
+          NABZ_SHADOW_EXTRA_PROXY: ${{ secrets.NABZ_SHADOW_EXTRA_PROXY }}
           RUNNER_TEMP: ${{ runner.temp }}
         shell: bash
         run: |
@@ -66,6 +75,9 @@ jobs:
           import sys
           import time
           import json
+          import math
+          from datetime import datetime
+          from urllib.parse import urlsplit
           from collections import Counter
           from urllib.parse import urlencode
           from pathlib import Path
@@ -94,6 +106,8 @@ jobs:
               "def poll_marketwide_history",
               "MARKET_QUOTE_VALIDATION_V3 = True",
               "MARKET_QUOTE_VALIDATION_V8 = True",
+              "MARKET_PROXY_SHARED_QUEUE_V10 = True",
+              "MARKET_SHADOW_RELIABILITY_V11 = True",
           )
           missing = [marker for marker in required_markers if marker not in source_text]
           if missing:
@@ -110,6 +124,82 @@ jobs:
           module = importlib.util.module_from_spec(spec)
           sys.modules[spec.name] = module
           spec.loader.exec_module(module)
+          assert module.MARKET_WIDE_ENABLED and not module.MARKET_WIDE_LIVE
+          assert not module.TELEGRAM_BOT_TOKEN
+          extra = os.environ.get("NABZ_SHADOW_EXTRA_PROXY", "").strip()
+          if extra:
+              parsed = urlsplit(extra)
+              if parsed.scheme not in ("http", "https", "socks4", "socks5", "socks5h") or not parsed.hostname or not parsed.port:
+                  raise RuntimeError("Invalid optional Shadow proxy format")
+              if extra not in module.TSETMC_PROXIES:
+                  module.TSETMC_PROXIES.append(extra)
+          print("SHADOW_PROXY_COUNT_V11", len(module.TSETMC_PROXIES), "extra_configured", bool(extra))
+          # Cache ONLY public per-instrument historical prices and volumes.
+          # Never copy the database, users, tokens, events or outboxes to cache.
+          cache_file = root / "runtime-shadow-history" / "public-history-v1.json"
+          columns = ("symbol", "date", "inscode", "heven", "price_min", "price_max",
+                     "price_yesterday", "price_first", "pclosing", "last_price", "trades",
+                     "volume", "value_rial", "finalized")
+
+          def restore_public_history(conn, today, latest):
+              if not cache_file.is_file():
+                  print("SHADOW_PUBLIC_HISTORY_CACHE_MISS")
+                  return
+              try:
+                  if cache_file.stat().st_size > 32*1024*1024:
+                      raise ValueError("size")
+                  data = json.loads(cache_file.read_text(encoding="utf-8"))
+                  if data.get("version") != 1 or data.get("columns") != list(columns):
+                      raise ValueError("schema")
+                  rows = data.get("rows", [])
+                  if not isinstance(rows,list) or len(rows)>150000:
+                      raise ValueError("rows")
+                  valid = []
+                  for r in rows:
+                      if not isinstance(r,list) or len(r)!=len(columns):
+                          continue
+                      symbol, day, code = r[:3]
+                      if (not isinstance(code,str) or not code.isdigit() or len(code)>24 or symbol!="MKT:"+code
+                              or type(day) is not int or not 20000101<=day<today or day>latest or r[-1]!=1):
+                          continue
+                      try:
+                          datetime.strptime(str(day), "%Y%m%d")
+                      except ValueError:
+                          continue
+                      if any(type(x) not in (int,float) or not math.isfinite(x) or x<0 for x in r[3:]):
+                          continue
+                      if r[8]<=0 or r[11]<=0:
+                          continue
+                      valid.append(tuple(r))
+                  with conn:
+                      before = conn.total_changes
+                      conn.executemany("INSERT OR IGNORE INTO daily("+",".join(columns)+") VALUES("+",".join("?" for _ in columns)+")", valid)
+                      inserted = conn.total_changes-before
+                      # Only reuse a baseline when cached rows include the latest
+                      # prior trading day and at least 20 actual traded sessions.
+                      conn.execute("""INSERT INTO meta(key,value)
+                          SELECT 'marketwide_history_symbol:'||inscode, CAST(? AS TEXT)
+                          FROM daily WHERE symbol='MKT:'||inscode AND date<? AND volume>0 AND pclosing>0
+                          GROUP BY inscode HAVING COUNT(DISTINCT date)>=20 AND MAX(date)=?
+                          ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                          WHERE CAST(meta.value AS INTEGER)<CAST(excluded.value AS INTEGER)""", (latest,today,latest))
+                  print("SHADOW_PUBLIC_HISTORY_CACHE_RESTORED", len(valid), "inserted", inserted)
+              except Exception as exc:
+                  print("SHADOW_PUBLIC_HISTORY_CACHE_REJECTED", type(exc).__name__)
+
+          def save_public_history(conn, today):
+              try:
+                  rows = [list(r) for r in conn.execute("SELECT "+",".join(columns)+
+                      " FROM daily WHERE symbol='MKT:'||inscode AND date<? AND volume>0 AND pclosing>0 AND finalized=1 ORDER BY date DESC LIMIT 150000", (today,))]
+                  if not rows:
+                      return
+                  cache_file.parent.mkdir(parents=True, exist_ok=True)
+                  temp = cache_file.with_suffix(".tmp")
+                  temp.write_text(json.dumps({"version":1,"columns":list(columns),"rows":rows}, separators=(",",":"), allow_nan=False), encoding="utf-8")
+                  temp.replace(cache_file)
+                  print("SHADOW_PUBLIC_HISTORY_CACHE_SAVED", len(rows))
+              except Exception as exc:
+                  print("SHADOW_PUBLIC_HISTORY_CACHE_SAVE_FAILED", type(exc).__name__)
 
           conn = module.connect_db()
           try:
@@ -121,6 +211,9 @@ jobs:
               if baseline_dates < 20:
                   raise RuntimeError(f"Insufficient baseline dates in restored DB: {baseline_dates}")
               print("RESTORED_DAILY_BASELINE_DATES", baseline_dates)
+              baseline_latest = conn.execute("SELECT MAX(date) FROM daily WHERE date<? AND volume>0 AND symbol NOT LIKE 'MKT:%'", (today,)).fetchone()[0]
+              if baseline_latest:
+                  restore_public_history(conn, today, int(baseline_latest))
 
               assert module.MARKET_WIDE_ENABLED and not module.MARKET_WIDE_LIVE
               assert not module.TELEGRAM_BOT_TOKEN
@@ -165,6 +258,7 @@ jobs:
               before_personal = conn.execute("SELECT COUNT(*) FROM bot_personal_outbox").fetchone()[0]
               started = time.monotonic()
               seeded_days = module.seed_marketwide_history(conn)
+              save_public_history(conn, today)
 
               print("HISTORY_WARMUP_SECONDS", round(time.monotonic()-started, 1))
               latest_days = conn.execute(
@@ -330,6 +424,8 @@ jobs:
               if not candidates:
                   candidates = list(rows.items())[:3]
               for code, row in candidates[:3]:
+                  if time.monotonic() < module.MARKET_V8_BACKGROUND_PAUSE:
+                      break
                   try:
                       response = module.tsetmc_session().get(
                           module.BASE_URL + f"/ClosingPrice/GetClosingPriceInfo/{code}", timeout=5)
@@ -372,10 +468,20 @@ jobs:
               print("QUOTE_FEED_ACCEPTANCE_OK")
               print("MARKETWIDE_SHADOW_TEST_COMPLETED")
           finally:
+              if 'today' in locals():
+                  save_public_history(conn, today)
+              module.SERVICE_STOP.set()
               conn.close()
           PY
+
+      - name: Save independent public Shadow history cache
+        if: always() && hashFiles('runtime-shadow-history/public-history-v1.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: runtime-shadow-history/public-history-v1.json
+          key: nabz-shadow-public-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Remove temporary decrypted source
         if: always()
         shell: bash
-        run: rm -rf -- "$RUNNER_TEMP/nabz-private" runtime-shadow
+        run: rm -rf -- "$RUNNER_TEMP/nabz-private" runtime-shadow runtime-shadow-history
