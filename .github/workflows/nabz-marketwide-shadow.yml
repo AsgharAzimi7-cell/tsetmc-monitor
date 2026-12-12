@@ -237,14 +237,21 @@ jobs:
                   starts.append(tick)
                   result = module.run_marketwide_engine_cycle(conn)
                   print(f"SHADOW_CYCLE_{i+1}", result, flush=True)
-                  if result.get("mode") != "SHADOW" or not result.get("processed"):
+                  if result.get("mode") == "stale-feed":
+                      if result.get("processed") != 0 or result.get("events") != 0:
+                          raise RuntimeError("Unsafe stale-feed result")
+                      print("SHADOW_CYCLE_SKIPPED", i+1, "stale-feed", flush=True)
+                      volume_advances.append(0)
+                      last_volumes = {}
+                  elif result.get("mode") != "SHADOW" or not result.get("processed"):
                       raise RuntimeError("Live shadow cycle unavailable")
+                  else:
+                      volumes = {c: module._market_quote_number(r.get("qTotTran5J"))
+                                 for c, r in module.MARKET_WATCH_STATE["rows"].items()}
+                      volume_advances.append(sum(v is not None and last_volumes.get(c) is not None and v > last_volumes[c]
+                                                 for c, v in volumes.items()))
+                      last_volumes = volumes
                   results.append(result)
-                  volumes = {c: module._market_quote_number(r.get("qTotTran5J"))
-                             for c, r in module.MARKET_WATCH_STATE["rows"].items()}
-                  volume_advances.append(sum(v is not None and last_volumes.get(c) is not None and v > last_volumes[c]
-                                             for c, v in volumes.items()))
-                  last_volumes = volumes
                   if i < 10:
                       time.sleep(max(0, 30 - (time.monotonic() - tick)))
 
@@ -334,6 +341,10 @@ jobs:
               print("QUOTE_VOLUME_ADVANCES_BY_CYCLE", volume_advances)
               print("QUOTE_COVERAGE_BY_CYCLE", [round(x, 3) for x in coverage])
               print("CLIENT_QUOTE_COVERAGE_BY_CYCLE", [round(x, 3) for x in eligible])
+              skipped = [i+1 for i, r in enumerate(results) if r.get("mode") == "stale-feed"]
+              print("STALE_FEED_CYCLES", skipped)
+              if skipped:
+                  raise RuntimeError("QUOTE_FEED_NOT_ACCEPTED: stale-feed cycles " + repr(skipped))
               if len(eligible) != len(results) or min(eligible, default=0) < 0.90:
                   raise RuntimeError("QUOTE_FEED_NOT_ACCEPTED: fewer than 90% of ready client rows have verified trade fields in at least one cycle; inspect raw schema and reference comparison")
               if sum(volume_advances) == 0:
