@@ -87,7 +87,7 @@ jobs:
           source = Path(os.environ["RUNNER_TEMP"]) / "nabz-private" / "TSETMC_COLLECTOR_FINAL_V4.py"
           source_text = source.read_text(encoding="utf-8-sig")
           required_markers = (
-              "MarketWide_DailyHistory_ByInsCode",
+              "def _fetch_market_history_batch(",
               "GetClosingPriceDailyList/{code}/50",
               "def seed_marketwide_history",
               "MARKET_HISTORY_ASYNC_V2 = True",
