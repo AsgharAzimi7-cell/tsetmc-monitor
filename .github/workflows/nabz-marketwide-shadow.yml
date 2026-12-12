@@ -93,6 +93,7 @@ jobs:
               "MARKET_HISTORY_ASYNC_V2 = True",
               "def poll_marketwide_history",
               "MARKET_QUOTE_VALIDATION_V3 = True",
+              "MARKET_QUOTE_VALIDATION_V8 = True",
           )
           missing = [marker for marker in required_markers if marker not in source_text]
           if missing:
@@ -134,8 +135,8 @@ jobs:
                   params = {"market": 0, "industrialGroup": "", "showTraded": "false",
                             "withBestLimits": "false", "hEven": 0, "RefID": 0}
                   params.update({f"paperTypes[{i}]": i+1 for i in range(9)})
-                  payload = module.api_get(module.BASE_URL + "/ClosingPrice/GetMarketWatch?" + urlencode(params),
-                                           "MARKET", "MarketWatchUniverseAudit", allow_fail=True)
+                  payload = module._shadow_market_json(module.BASE_URL + "/ClosingPrice/GetMarketWatch?" + urlencode(params),
+                                                        "MarketWatchUniverseAudit", retry_transport=False)
                   raw = module.unwrap_list(payload, ("marketwatch",))
                   rows = [module._marketwatch_normalize_row(r) for r in raw]
                   reference = {r["insCode"]: r for r in rows if r.get("insCode") and r.get("lVal18AFC")
@@ -224,6 +225,15 @@ jobs:
                   time.sleep(min(15, 9 * 3600 - session_second()))
               if session_second() > 12 * 3600 + 24 * 60:
                   raise RuntimeError("Not enough session time for live cycles")
+              # Date validation is a separate warm-up, not a measured test cycle.
+              # Keep the same 90% acceptance for EVERY one of the 11 measured cycles.
+              date_budget = max(0, min(480, 12 * 3600 + 24 * 60 - session_second() - 25))
+              if date_budget >= 30:
+                  module.prime_marketwide_quote_references(conn, max_seconds=date_budget)
+              else:
+                  print("MARKET_DATE_WARMUP_SKIPPED_V8", "insufficient_session_time")
+              if session_second() > 12 * 3600 + 24 * 60:
+                  raise RuntimeError("Not enough session time after date warm-up")
               # Refresh full quotes after historical warm-up, not stale auction quotes.
               module.MARKET_WATCH_STATE["last_full_refresh"] = 0
               results = []
@@ -285,6 +295,14 @@ jobs:
                       n, side = sig["number"], sig["side"]
                       m = sig.get("metrics") or {}
                       counts[str(n)] += 1
+                      if n == 7:
+                          before, after = m.get("before"), m.get("after")
+                          if before is None or after is None or before < 0 or after < 0:
+                              raise RuntimeError("RULE7_INVALID_QUEUE_FIELDS")
+                          if before > 0 and abs(after-before)*4 < before:
+                              raise RuntimeError("RULE7_BELOW_25_PERCENT")
+                          if before == 0 and not (after > 0 and m.get("formation")):
+                              raise RuntimeError("RULE7_INVALID_ZERO_BASE")
                       if n == 6:
                           stages[str(m.get("stage"))] += 1
                       # Stage 20 and 50 are allowed to overlap within a volume episode.
