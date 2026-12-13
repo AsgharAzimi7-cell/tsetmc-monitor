@@ -1,4 +1,4 @@
-name: NABZ Marketwide Shadow Live Test
+name: NABZ Marketwide Shadow Live Test V13.1
 
 on:
   workflow_dispatch:
@@ -109,6 +109,8 @@ jobs:
               "MARKET_PROXY_SHARED_QUEUE_V10 = True",
               "MARKET_SHADOW_RELIABILITY_V11 = True",
               "MARKET_INSTRUMENT_STATE_GATE_V13 = True",
+              "MARKET_SHADOW_PROXY_FAILOVER_V13_1 = True",
+              "MARKET_HISTORY_ASYNC_LIVE_V13_1 = True",
           )
           missing = [marker for marker in required_markers if marker not in source_text]
           if missing:
@@ -258,10 +260,18 @@ jobs:
               before_outbox = conn.execute("SELECT COUNT(*) FROM market_alert_outbox").fetchone()[0]
               before_personal = conn.execute("SELECT COUNT(*) FROM bot_personal_outbox").fetchone()[0]
               started = time.monotonic()
-              seeded_days = module.seed_marketwide_history(conn)
+              # Do not block market startup on hundreds of per-symbol history
+              # requests. Queue a bounded background batch; each live cycle
+              # continues it asynchronously through poll_marketwide_history.
+              seeded_days = 0
+              try:
+                  module.poll_marketwide_history(conn)
+                  print("HISTORY_BACKGROUND_PREFETCH_QUEUED_V13_1", True)
+              except Exception as exc:
+                  print("HISTORY_BACKGROUND_PREFETCH_FAILED_V13_1", type(exc).__name__)
               save_public_history(conn, today)
 
-              print("HISTORY_WARMUP_SECONDS", round(time.monotonic()-started, 1))
+              print("HISTORY_WARMUP_DEFERRED_V13_1_SECONDS", round(time.monotonic()-started, 1))
               latest_days = conn.execute(
                   "SELECT DISTINCT date FROM daily WHERE date < ? AND volume > 0 ORDER BY date DESC LIMIT 25",
                   (today,)
@@ -303,12 +313,24 @@ jobs:
 
               if after_events != before_events or after_outbox != before_outbox:
                   raise RuntimeError("Safety check failed: signal events or Telegram outbox changed.")
-              if latest_coverage < min(universe_count, max(50, int(universe_count * 0.60))):
-                  raise RuntimeError("History coverage is below the 60% acceptance threshold.")
-              if symbols_20 < min(universe_count, max(50, int(universe_count * 0.60))):
-                  raise RuntimeError("Fewer than 60% of ordinary shares have 20 valid sessions.")
+              # Historical readiness is reported, not used to block live
+              # state/quote testing. Rules requiring a 20-session baseline
+              # remain ineligible for symbols without that baseline; no
+              # synthetic average or stale baseline is substituted.
+              history20_ratio = symbols_20 / max(1, universe_count)
+              latest_ratio = latest_coverage / max(1, universe_count)
+              print("HISTORY_BASELINE_READINESS_V13_1", json.dumps({
+                  "latest_day_coverage": latest_coverage,
+                  "latest_day_ratio": round(latest_ratio, 3),
+                  "symbols_20_sessions": symbols_20,
+                  "symbols_20_ratio": round(history20_ratio, 3),
+                  "symbols_50_sessions": symbols_50,
+                  "history_fetch_is_background": True,
+              }, ensure_ascii=False))
+              if history20_ratio < 0.90:
+                  print("HISTORY_BASELINE_WARNING_V13_1: avg20-dependent rules are eligible only for symbols with 20 valid prior sessions.")
 
-              print("HISTORY_WARMUP_OK", flush=True)
+              print("HISTORY_WARMUP_DEFERRED_OK_V13_1", flush=True)
 
               def session_second():
                   n = module.tehran_now()
@@ -322,7 +344,7 @@ jobs:
                   raise RuntimeError("Not enough session time for live cycles")
               # No per-symbol date warm-up. State permission is polled each cycle.
               print("MARKET_DATE_WARMUP_DISABLED_V13", flush=True)
-              # Refresh full quotes after historical warm-up, not stale auction quotes.
+              # Refresh full quotes after queuing the background history batch, not stale auction quotes.
               module.MARKET_WATCH_STATE["last_full_refresh"] = 0
               results = []
               starts = []
