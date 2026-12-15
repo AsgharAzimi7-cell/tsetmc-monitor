@@ -1,4 +1,4 @@
-name: NABZ Marketwide Shadow Live Test V14
+name: NABZ Marketwide Shadow Live Test V14.1
 
 on:
   workflow_dispatch:
@@ -37,7 +37,7 @@ jobs:
           set -eu
           umask 077
           test ! -f TSETMC_COLLECTOR_FINAL_V4.py
-          python github_support/source_crypto.py open collector_source_v14_single_client_test.enc "$RUNNER_TEMP/nabz-private"
+          python github_support/source_crypto.py open collector_source_v14_1_startup_test.enc "$RUNNER_TEMP/nabz-private"
 
       - name: Restore latest database snapshot
         env:
@@ -100,9 +100,9 @@ jobs:
           print("SHADOW_DB_COPY_OK", shadow_db.stat().st_size)
 
           source = Path(os.environ["RUNNER_TEMP"]) / "nabz-private" / "TSETMC_COLLECTOR_FINAL_V4.py"
-          if hashlib.sha256(source.read_bytes()).hexdigest() != "9a0703b5697f020e888336ba1a79f7efcbc5573b1b3d71560af7f82bb65be843":
+          if hashlib.sha256(source.read_bytes()).hexdigest() != "bcbc472795b3b2cb7bb5001ee46623ec85439e33b3baf5da27f2aeaa8c90bd8c":
               raise RuntimeError("V14 source SHA256 mismatch; use the previously tested ENC")
-          print("EXPECTED_V14_SOURCE_SHA256_OK")
+          print("EXPECTED_V14_1_SOURCE_SHA256_OK")
           source_text = source.read_text(encoding="utf-8-sig")
           required_markers = (
               "def _fetch_market_history_batch(",
@@ -116,6 +116,7 @@ jobs:
               "MARKET_SHADOW_RELIABILITY_V11 = True",
               "MARKET_INSTRUMENT_STATE_GATE_V13 = False",
               "MARKET_SINGLE_CLIENT_V14 = True",
+              "MARKET_STARTUP_RETRY_V14_1 = True",
               "def fetch_marketwide_single_clients(",
               "def _market_single_apply(",
               "MARKET_SHADOW_PROXY_FAILOVER_V13_1 = True",
@@ -229,7 +230,7 @@ jobs:
 
               assert module.MARKET_WIDE_ENABLED and not module.MARKET_WIDE_LIVE
               assert not module.TELEGRAM_BOT_TOKEN
-              universe_count, changed = module.refresh_marketwide_universe(conn)
+              universe_count, changed = module.bootstrap_marketwide_universe(conn)
               print("ORDINARY_SHARE_UNIVERSE", universe_count)
               if universe_count < 250:
                   raise RuntimeError("Market universe is incomplete")
