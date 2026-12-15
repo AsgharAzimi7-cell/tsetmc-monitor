@@ -41,7 +41,7 @@ jobs:
             echo "Refusing to use plaintext collector from repository."
             exit 1
           fi
-          python github_support/source_crypto.py open collector_source_marketwide_20_50_test.enc "$RUNNER_TEMP/nabz-private"
+          python github_support/source_crypto.py open collector_source_rule5_8_test.enc "$RUNNER_TEMP/nabz-private"
           test -s "$RUNNER_TEMP/nabz-private/TSETMC_COLLECTOR_FINAL_V4.py"
           python - <<'PY'
           import os
@@ -66,7 +66,7 @@ jobs:
         shell: bash
         run: |
           set -eu
-          python github_support/nabz_10_conditions_offline_test_v1.py \
+          python github_support/nabz_10_conditions_offline_test_v3.py.enc \
             --source "$RUNNER_TEMP/nabz-private/TSETMC_COLLECTOR_FINAL_V4.py"
 
       - name: Remove temporary plaintext source
