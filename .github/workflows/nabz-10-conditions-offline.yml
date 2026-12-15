@@ -41,7 +41,7 @@ jobs:
             echo "Refusing to use plaintext collector from repository."
             exit 1
           fi
-          python github_support/source_crypto.py open collector_source_rule5_8_test.enc "$RUNNER_TEMP/nabz-private"
+          python github_support/source_crypto.py open collector_source_v14_single_client_test.enc "$RUNNER_TEMP/nabz-private"
           test -s "$RUNNER_TEMP/nabz-private/TSETMC_COLLECTOR_FINAL_V4.py"
           python - <<'PY'
           import os
@@ -53,25 +53,37 @@ jobs:
               "class NabzSignalEngine:",
               "MARKET_SHADOW_PROXY_FAILOVER_V13_1 = True",
               "MARKET_HISTORY_ASYNC_LIVE_V13_1 = True",
+              "MARKET_SINGLE_CLIENT_V14 = True",
+              "MARKET_INSTRUMENT_STATE_GATE_V13 = False",
           )
           missing = [marker for marker in required if marker not in text]
           if missing:
-              raise SystemExit("Encrypted source is not the expected V13.1 source: " + repr(missing))
+              raise SystemExit("Encrypted source is not the expected V14 integrated source: " + repr(missing))
           compile(text, str(source), "exec")
-          print("EXPECTED_V13_1_SOURCE_OK")
+          print("EXPECTED_V14_SOURCE_OK")
           PY
           echo "PRIVATE_SOURCE_DECRYPTED_IN_TEMP"
 
       - name: Run offline 10-condition tests
         shell: bash
+        env:
+          NABZ_DATA_DIR: ${{ runner.temp }}/nabz-v14-offline
+          NABZ_REQUIRE_EXISTING_DB: "0"
+          TELEGRAM_BOT_TOKEN: ""
+          TELEGRAM_CHAT_ID: ""
+          TELEGRAM_CHANNEL_ID: ""
+          TSETMC_PROXY: ""
+          TSETMC_PROXIES: ""
+          NABZ_MARKETWIDE_ENABLED: "1"
+          NABZ_MARKETWIDE_LIVE: "0"
         run: |
           set -eu
-          python github_support/nabz_10_conditions_offline_test_v3.py \
+          python github_support/nabz_10_conditions_offline_test_v4.py \
             --source "$RUNNER_TEMP/nabz-private/TSETMC_COLLECTOR_FINAL_V4.py"
 
       - name: Remove temporary plaintext source
         if: always()
         shell: bash
         run: |
-          rm -rf "$RUNNER_TEMP/nabz-private"
+          rm -rf "$RUNNER_TEMP/nabz-private" "$RUNNER_TEMP/nabz-v14-offline"
           echo "TEMP_SOURCE_CLEANUP_COMPLETE"
