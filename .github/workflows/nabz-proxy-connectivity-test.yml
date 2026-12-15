@@ -7,169 +7,150 @@ concurrency:
   cancel-in-progress: false
 jobs:
   proxy-test:
+    if: github.ref == 'refs/heads/test-10-conditions'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install SOCKS support
-        run: python -m pip install "requests[socks]"
-      - name: Test public data connectivity (no secrets or database)
+      - name: Install dependencies
+        run: python -m pip install requests
+      - name: Test V14.2 public endpoints (no secrets or database)
         shell: bash
         run: |
           python -u - <<'PY'
-          import datetime as dt
           import json
           import math
           import re
           import statistics
           import time
+          from datetime import datetime, timedelta, timezone
           import requests
-          import socks
-          
-          BASE = 'https://cdn.tsetmc.com/api/'
-          CODE = '63363116407864462'
-          TZ = dt.timezone(dt.timedelta(hours=3, minutes=30))
-          PROXIES = [
-              ('P1', 'socks5h://45.135.241.234:1081'),
-              ('P2', 'socks4://80.191.46.61:1099'),
-              ('P3', 'socks5h://46.38.138.184:1080'),
-              ('P4', 'socks4://81.91.157.133:5678'),
-          ]
-          PARAMS = {'market': 0, 'industrialGroup': '', 'showTraded': 'false',
-                    'withBestLimits': 'true', 'hEven': 0, 'RefID': 0,
-                    **{f'paperTypes[{i}]': i+1 for i in range(9)}}
-          PATHS = {'single': f'ClosingPrice/GetClosingPriceInfo/{CODE}',
-                   'bulk': 'ClosingPrice/GetMarketWatch', 'client': 'ClientType/GetClientTypeAll',
-                   'history': f'ClosingPrice/GetClosingPriceDailyList/{CODE}/50'}
-          
-          def now(): return dt.datetime.now(TZ)
-          def log(tag, data): print(tag, json.dumps(data, ensure_ascii=False), flush=True)
-          def number(v):
+
+          BASE = "https://cdn.tsetmc.com/api/"
+          PROXY = "http://2.144.6.41:8118"
+          CODES = {"لابسا": "63363116407864462", "وسدید": "41713045190742691", "فاراک": "20865316761157979"}
+          PARAMS = {"market": 0, "industrialGroup": "", "showTraded": "false",
+                    "withBestLimits": "true", "hEven": 0, "RefID": 0,
+                    **{f"paperTypes[{i}]": i+1 for i in range(9)}}
+          FIELDS = {
+              "rb": ("buy_I_Volume", "buyIVolume", "n_buy_volume"),
+              "rs": ("sell_I_Volume", "sellIVolume", "n_sell_volume"),
+              "lb": ("buy_N_Volume", "buyNVolume", "l_buy_volume"),
+              "ls": ("sell_N_Volume", "sellNVolume", "l_sell_volume"),
+              "rbc": ("buy_CountI", "buy_I_Count", "buyICount", "n_buy_count"),
+              "rsc": ("sell_CountI", "sell_I_Count", "sellICount", "n_sell_count"),
+              "lbc": ("buy_CountN", "buy_N_Count", "buyNCount", "l_buy_count"),
+              "lsc": ("sell_CountN", "sell_N_Count", "sellNCount", "l_sell_count"),
+          }
+          TZ = timezone(timedelta(hours=3, minutes=30))
+
+          def log(tag, data):
+              print(tag, json.dumps(data, ensure_ascii=False), flush=True)
+
+          def field(obj, key):
+              return next((v for k,v in obj.items() if str(k).casefold() == key.casefold()), None)
+
+          def number(value):
+              if isinstance(value, bool): return None
               try:
-                  if isinstance(v, bool): return None
-                  n = float(v)
-                  return n if math.isfinite(n) and n >= 0 else None
-              except (ValueError, TypeError, OverflowError): return None
-          
-          def quote(row, short=False):
-              if not isinstance(row, dict): return None
-              keys = ('pdv','pcl','qtj','qtc','ztt') if short else ('pDrCotVal','pClosing','qTotTran5J','qTotCap','zTotTran')
-              vals = [number(row.get(k)) for k in keys]
-              if any(v is None for v in vals) or min(vals[:2]) <= 0: return None
-              day = number(row.get('dEven'))
-              heven = number(row.get('hEven'))
-              if heven is None or not 0 < heven <= 235959 or heven//100%100 >= 60 or heven%100 >= 60: return None
-              return dict(zip(('last','close','volume','value','trades'), vals), day=int(day) if day is not None else None, time=int(heven))
-          
-          def extract(payload, kind):
-              if not isinstance(payload, dict): return None
-              if kind == 'single':
-                  q = quote(payload.get('closingPriceInfo'))
-                  if not q: return None
-                  try: dt.datetime.strptime(str(q['day']), '%Y%m%d')
-                  except (ValueError, TypeError): return None
-                  return {'quote': q, 'today': q['day'] == int(now().strftime('%Y%m%d'))}
-              if kind == 'bulk':
-                  rows = payload.get('marketwatch')
-                  if not isinstance(rows, list): return None
-                  stocks = {str(r['insCode']):r for r in rows if isinstance(r, dict) and r.get('insCode') and str(r.get('yVal')) in ('300','303','309')}
-                  q = quote(stocks.get(CODE), True)
-                  if len(stocks) < 250 or not q: return None
-                  return {'quote': q, 'stocks':len(stocks), 'positive_volume':sum((number(r.get('qtj')) or 0)>0 for r in stocks.values())}
-              if kind == 'client':
-                  rows = payload.get('clientTypeAllDto')
-                  if not isinstance(rows, list) or len(rows)<100: return None
-                  row = next((r for r in rows if isinstance(r,dict) and str(r.get('insCode',r.get('inscode',''))) == CODE), None)
-                  if row is None: return None
-                  aliases = [('buy_I_Volume','buyIVolume','n_buy_volume'),('sell_I_Volume','sellIVolume','n_sell_volume'),('buy_N_Volume','buyNVolume','l_buy_volume'),('sell_N_Volume','sellNVolume','l_sell_volume')]
-                  vals = [next((number(row[k]) for k in keys if k in row and row[k] is not None),None) for keys in aliases]
-                  if any(v is None for v in vals): return None
-                  return {'rows':len(rows),'buy_volume':vals[0]+vals[2],'sell_volume':vals[1]+vals[3]}
-              rows = payload.get('closingPriceDaily')
-              if not isinstance(rows,list): return None
-              dates=set()
-              today=int(now().strftime('%Y%m%d'))
+                  n = float(value)
+                  return int(n) if math.isfinite(n) and n >= 0 and n.is_integer() else None
+              except (TypeError, ValueError, OverflowError): return None
+
+          def client(payload, code):
+              if not isinstance(payload, dict): raise ValueError("invalid_payload")
+              row = next((field(payload, k) for k in ("clientType", "clientTypeDto") if field(payload, k) is not None), payload)
+              if isinstance(row, list) and len(row) == 1: row = row[0]
+              if not isinstance(row, dict): raise ValueError("invalid_row")
+              identity = field(row, "insCode")
+              if identity not in (None, "") and str(identity) != code: raise ValueError("identity_mismatch")
+              vals = {}
+              for key, aliases in FIELDS.items():
+                  value = next((field(row, a) for a in aliases if field(row, a) not in (None, "")), None)
+                  vals[key] = number(value)
+                  if vals[key] is None: raise ValueError("invalid_" + key)
+              buy, sell = vals["rb"] + vals["lb"], vals["rs"] + vals["ls"]
+              return {**vals, "buy_volume": buy, "sell_volume": sell, "balanced": buy == sell,
+                      "quality": ("positive" if buy else "zero") if buy == sell else "side_mismatch",
+                      "identity": "request_path" if identity in (None, "") else "body_code"}
+
+          def market(payload):
+              rows = payload.get("marketwatch") if isinstance(payload, dict) else None
+              if not isinstance(rows, list): raise ValueError("invalid_marketwatch")
+              stocks = {}
               for row in rows:
-                  if not isinstance(row,dict): continue
-                  day=number(row.get('dEven')); vol=number(row.get('qTotTran5J'))
-                  if day is None or vol is None or not vol>0 or day>=today: continue
-                  try: dt.datetime.strptime(str(int(day)),'%Y%m%d')
-                  except ValueError: continue
-                  dates.add(int(day))
-              if len(dates)<20: return None
-              return {'rows':len(rows),'prior_traded_days':len(dates),'latest':max(dates)}
-          
-          def session(proxy=None):
-              s=requests.Session(); s.trust_env=False
-              s.headers['Accept']='application/json'
-              if proxy: s.proxies={'http':proxy,'https':proxy}
-              return s
-          
+                  if not isinstance(row, dict) or str(row.get("yVal")) not in ("300", "303", "309"): continue
+                  symbol = str(row.get("lVal18AFC") or row.get("lVal18") or row.get("lva") or "").strip()
+                  if symbol.endswith(("2", "۲", "٢")): continue
+                  if row.get("insCode"): stocks[str(row["insCode"])] = row
+              present = {name: code in stocks for name, code in CODES.items()}
+              return {"rows": len(rows), "ordinary_stocks": len(stocks), "targets_present": present,
+                      "valid": len(stocks) >= 250 and all(present.values())}
+
           class Restricted(Exception): pass
-          
-          def query(s, label, kind, round_no):
-              rec={'proxy':label,'round':round_no,'kind':kind,'http':None,'ok':False,'started':now().isoformat()}
-              start=time.monotonic()
-              restricted=False
+
+          def query(session, kind, round_no, name=None, code=None):
+              rec = {"round": round_no, "kind": kind, "symbol": name, "code": code, "ok": False,
+                     "started": datetime.now(TZ).isoformat()}
+              path = "ClosingPrice/GetMarketWatch" if kind == "marketwatch" else f"ClientType/GetClientType/{code}/1/0"
+              start = time.monotonic()
+              restricted = False
               try:
-                  with s.get(BASE+PATHS[kind],params=PARAMS if kind=='bulk' else None,timeout=(15,12),verify=True,allow_redirects=False) as r:
-                      rec['http']=r.status_code
-                      if r.status_code in (401,403,429): restricted=True; rec['error']='ACCESS_RESTRICTED'
-                      elif r.status_code!=200: rec['error']='HTTP_'+str(r.status_code)
+                  with session.get(BASE+path, params=PARAMS if kind == "marketwatch" else None,
+                                   timeout=(18, 12) if kind == "marketwatch" else (4, 5),
+                                   verify=True, allow_redirects=False) as r:
+                      rec["http"] = r.status_code
+                      if r.status_code in (401,403,407,429): restricted = True; rec["error"] = "ACCESS_RESTRICTED"
+                      elif r.status_code != 200: rec["error"] = "HTTP_" + str(r.status_code)
+                      elif any(x in r.text[:8192].lower() for x in ("<html", "<!doctype html", "general error detected", "دسترسی شما", "مسدود")):
+                          restricted = True; rec["error"] = "ACCESS_OR_NON_JSON_PAGE"
                       else:
-                          prefix=r.text[:8192].lower()
-                          if any(x in prefix for x in ('<html','<!doctype html','general error detected','دسترسی شما','مسدود')):
-                              restricted=True; rec['error']='ACCESS_OR_NON_JSON_PAGE'
-                          else:
-                              data=extract(r.json(),kind)
-                              if data is None: rec['error']='INVALID_SCHEMA'
-                              else: rec.update(ok=True,**data)
+                          data = market(r.json()) if kind == "marketwatch" else client(r.json(), code)
+                          rec.update(data)
+                          rec["ok"] = data["valid"] if kind == "marketwatch" else data["balanced"]
+                          if not rec["ok"]: rec["error"] = "INVALID_UNIVERSE" if kind == "marketwatch" else "SIDE_MISMATCH"
               except requests.exceptions.RequestException as e:
-                  rec['error']=type(e).__name__
-                  if re.search(r'(?<!\d)(401|403|429)(?!\d)',str(e)):
-                      restricted=True; rec['error']='ACCESS_RESTRICTED_EXCEPTION'
-              except (ValueError,TypeError): rec['error']='INVALID_JSON'
-              rec['seconds']=round(time.monotonic()-start,3)
-              log('PROXY_PROBE',rec)
-              if restricted: raise Restricted(label)
-              time.sleep(2)
+                  rec["error"] = type(e).__name__
+                  rec["detail"] = str(e)[:300]
+                  if re.search(r"(?<!\d)(401|403|407|429)(?!\d)", str(e)):
+                      restricted = True; rec["error"] = "ACCESS_RESTRICTED_EXCEPTION"
+              except (ValueError, TypeError) as e:
+                  rec["error"] = str(e)[:150]
+              rec["seconds"] = round(time.monotonic()-start, 3)
+              log("PROXY_PROBE", rec)
+              if restricted: raise Restricted(rec["error"])
+              time.sleep(1)
               return rec
-          
+
           def run():
-              log('PROXY_TEST_START',{'time':now().isoformat(),'candidate_count':len(PROXIES),'socks':True,'rounds':2})
-              results={label:[] for label,_ in PROXIES}
+              rows = []
+              log("PROXY_TEST_START", {"proxy": PROXY, "rounds": 2, "targets": CODES, "mode": "sequential"})
               try:
-                  with session() as s: query(s,'DIRECT','single',0)
-                  # Sequential, low rate. Never switch after a denial or rate limit.
-                  for round_no in (1,2):
-                      for label,proxy in PROXIES:
-                          if round_no==2 and not results[label][0]['complete']: continue
-                          with session(proxy) as s:
-                              rows=[]
-                              for kind in ('single','bulk','client','history','single'):
-                                  rec=query(s,label,kind,round_no); rows.append(rec)
-                                  if not rec['ok']: break
-                          complete=len(rows)==5 and all(r['ok'] for r in rows)
-                          data={'round':round_no,'complete':complete,'requests':len(rows),'successful':sum(r['ok'] for r in rows)}
-                          if complete:
-                              a,b,c,h,d=rows; qa,qb,qd=a['quote'],b['quote'],d['quote']
-                              data.update(today=a['today'] and d['today'],same_day=qa['day']==qd['day'],bulk_day_ok=qb['day'] in (None,0,qa['day']),volume_between=qa['volume']<=qb['volume']<=qd['volume'],client_balanced=c['buy_volume']==c['sell_volume'],client_buy_volume=c['buy_volume'],bulk_volume=qb['volume'],single_mean_seconds=round(statistics.mean([a['seconds'],d['seconds']]),3),bulk_seconds=b['seconds'],client_seconds=c['seconds'],history_seconds=h['seconds'],single_last_time=qd['time'],single_last_volume=qd['volume'])
-                              data['consistent']=all(data[k] for k in ('today','same_day','bulk_day_ok','volume_between','client_balanced'))
-                          results[label].append(data); log('PROXY_ROUND',{'proxy':label,**data})
+                  with requests.Session() as s:
+                      s.trust_env = False
+                      s.headers["Accept"] = "application/json"
+                      s.proxies = {"http": PROXY, "https": PROXY}
+                      for round_no in (1, 2):
+                          rows.append(query(s, "marketwatch", round_no))
+                          for name, code in CODES.items():
+                              rows.append(query(s, "client", round_no, name, code))
               except Restricted as e:
-                  log('PROXY_TEST_STOP',{'reason':'ACCESS_RESTRICTED','route':str(e),'results':results}); return
-              ranked=[]
-              for label,proxy in PROXIES:
-                  rows=results[label]
-                  if len(rows)==2 and all(r.get('consistent') for r in rows): status='PASS_INITIAL'
-                  elif rows and any(r['complete'] for r in rows): status='REVIEW'
-                  else: status='FAIL'
-                  summary={'proxy':label,'status':status,'rounds':rows}
-                  log('PROXY_SUMMARY',summary)
-                  if status=='PASS_INITIAL': ranked.append((statistics.mean(r['bulk_seconds'] for r in rows),label))
-              log('PROXY_TEST_DONE',{'ranked_initial_pass':[label for _,label in sorted(ranked)]})
-          
-          if __name__=='__main__': run()
+                  log("PROXY_TEST_STOP", {"reason": str(e), "completed": len(rows)})
+                  return 2
+              market_rows = [r for r in rows if r["kind"] == "marketwatch"]
+              clients = [r for r in rows if r["kind"] == "client"]
+              valid_clients = [r for r in clients if r["ok"]]
+              passed = len(rows) == 8 and all(r["ok"] for r in rows)
+              log("PROXY_TEST_DONE", {"status": "PASS_INITIAL" if passed else "REVIEW",
+                  "marketwatch_ok": sum(r["ok"] for r in market_rows), "marketwatch_total": len(market_rows),
+                  "client_ok": len(valid_clients), "client_total": len(clients),
+                  "client_mean_seconds": round(statistics.mean(r["seconds"] for r in valid_clients), 3) if valid_clients else None,
+                  "client_max_seconds": max((r["seconds"] for r in valid_clients), default=None),
+                  "load_test": False})
+              return 0 if passed else 1
+
+          if __name__ == "__main__":
+              raise SystemExit(run())
           PY
