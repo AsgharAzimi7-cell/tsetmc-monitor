@@ -1,89 +1,506 @@
-name: NABZ 10 Conditions Offline Test
+name: NABZ Marketwide Shadow Live Test V14
 
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: nabz-10-conditions-offline-${{ github.ref }}
+  group: nabz-marketwide-shadow
   cancel-in-progress: false
 
 jobs:
-  offline-test:
+  shadow:
     if: github.ref == 'refs/heads/test-10-conditions'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
     env:
+      NABZ_DATA_DIR: ${{ github.workspace }}/runtime
       PYTHONUNBUFFERED: "1"
-
     steps:
-      - name: Checkout test branch
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install project dependencies
+      - name: Install dependencies
         run: pip install -r requirements.txt "requests[socks]"
 
-      - name: Decrypt collector source into runner temp
+      - name: Decrypt marketwide test source
         env:
           NABZ_CODE_KEY: ${{ secrets.NABZ_CODE_KEY }}
         shell: bash
         run: |
           set -eu
           umask 077
-          if [[ -f TSETMC_COLLECTOR_FINAL_V4.py ]]; then
-            echo "Refusing to use plaintext collector from repository."
-            exit 1
-          fi
+          test ! -f TSETMC_COLLECTOR_FINAL_V4.py
           python github_support/source_crypto.py open collector_source_v14_single_client_test.enc "$RUNNER_TEMP/nabz-private"
-          test -s "$RUNNER_TEMP/nabz-private/TSETMC_COLLECTOR_FINAL_V4.py"
-          python - <<'PY'
-          import os
-          from pathlib import Path
-          source = Path(os.environ["RUNNER_TEMP"]) / "nabz-private" / "TSETMC_COLLECTOR_FINAL_V4.py"
-          text = source.read_text(encoding="utf-8-sig")
-          required = (
-              "class NabzSignal:",
-              "class NabzSignalEngine:",
-              "MARKET_SHADOW_PROXY_FAILOVER_V13_1 = True",
-              "MARKET_HISTORY_ASYNC_LIVE_V13_1 = True",
-              "MARKET_SINGLE_CLIENT_V14 = True",
-              "MARKET_INSTRUMENT_STATE_GATE_V13 = False",
-          )
-          missing = [marker for marker in required if marker not in text]
-          if missing:
-              raise SystemExit("Encrypted source is not the expected V14 integrated source: " + repr(missing))
-          compile(text, str(source), "exec")
-          print("EXPECTED_V14_SOURCE_OK")
-          PY
-          echo "PRIVATE_SOURCE_DECRYPTED_IN_TEMP"
 
-      - name: Run offline 10-condition tests
-        shell: bash
+      - name: Restore latest database snapshot
         env:
-          NABZ_DATA_DIR: ${{ runner.temp }}/nabz-v14-offline
-          NABZ_REQUIRE_EXISTING_DB: "0"
+          GH_TOKEN: ${{ github.token }}
+          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
+          MIGRATE_V3: "false"
+        run: python github_support/state.py restore
+
+      - name: Restore independent public Shadow history cache
+        uses: actions/cache/restore@v4
+        with:
+          path: runtime-shadow-history/public-history-v1.json
+          key: nabz-shadow-public-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            nabz-shadow-public-history-v1-
+
+      - name: Run marketwide history and live shadow cycles
+        env:
+          NABZ_DATA_DIR: ${{ github.workspace }}/runtime-shadow
+          NABZ_REQUIRE_EXISTING_DB: "1"
+          NABZ_MARKETWIDE_ENABLED: "1"
+          NABZ_MARKETWIDE_LIVE: "0"
           TELEGRAM_BOT_TOKEN: ""
           TELEGRAM_CHAT_ID: ""
           TELEGRAM_CHANNEL_ID: ""
-          TSETMC_PROXY: ""
-          TSETMC_PROXIES: ""
-          NABZ_MARKETWIDE_ENABLED: "1"
-          NABZ_MARKETWIDE_LIVE: "0"
-        run: |
-          set -eu
-          python github_support/nabz_10_conditions_offline_test_v4.py \
-            --source "$RUNNER_TEMP/nabz-private/TSETMC_COLLECTOR_FINAL_V4.py"
-
-      - name: Remove temporary plaintext source
-        if: always()
+          TSETMC_PROXY: ${{ secrets.TSETMC_PROXY }}
+          TSETMC_PROXIES: ${{ secrets.TSETMC_PROXIES }}
+          NABZ_SHADOW_EXTRA_PROXY: ${{ secrets.NABZ_SHADOW_EXTRA_PROXY }}
+          RUNNER_TEMP: ${{ runner.temp }}
         shell: bash
         run: |
-          rm -rf "$RUNNER_TEMP/nabz-private" "$RUNNER_TEMP/nabz-v14-offline"
-          echo "TEMP_SOURCE_CLEANUP_COMPLETE"
+          set -eu
+          python - <<'PY'
+          import hashlib
+          import importlib.util
+          import os
+          import sqlite3
+          import sys
+          import time
+          import json
+          import math
+          from datetime import datetime
+          from urllib.parse import urlsplit
+          from collections import Counter
+          from urllib.parse import urlencode
+          from pathlib import Path
+
+          root = Path.cwd()
+          original_db = root / "runtime" / "TSETMC_LOCAL_HISTORY.db"
+          if not original_db.is_file():
+              raise RuntimeError("Restored database not found; history-only test stopped.")
+
+          shadow_dir = root / "runtime-shadow"
+          shadow_dir.mkdir(parents=True, exist_ok=True)
+          shadow_db = shadow_dir / "TSETMC_LOCAL_HISTORY.db"
+          if shadow_db.exists():
+              shadow_db.unlink()
+          with sqlite3.connect(original_db) as src, sqlite3.connect(shadow_db) as dst:
+              src.backup(dst)
+          print("SHADOW_DB_COPY_OK", shadow_db.stat().st_size)
+
+          source = Path(os.environ["RUNNER_TEMP"]) / "nabz-private" / "TSETMC_COLLECTOR_FINAL_V4.py"
+          if hashlib.sha256(source.read_bytes()).hexdigest() != "9a0703b5697f020e888336ba1a79f7efcbc5573b1b3d71560af7f82bb65be843":
+              raise RuntimeError("V14 source SHA256 mismatch; use the previously tested ENC")
+          print("EXPECTED_V14_SOURCE_SHA256_OK")
+          source_text = source.read_text(encoding="utf-8-sig")
+          required_markers = (
+              "def _fetch_market_history_batch(",
+              "GetClosingPriceDailyList/{code}/50",
+              "def seed_marketwide_history",
+              "MARKET_HISTORY_ASYNC_V2 = True",
+              "def poll_marketwide_history",
+              "MARKET_QUOTE_VALIDATION_V3 = True",
+              "MARKET_QUOTE_VALIDATION_V8 = True",
+              "MARKET_PROXY_SHARED_QUEUE_V10 = True",
+              "MARKET_SHADOW_RELIABILITY_V11 = True",
+              "MARKET_INSTRUMENT_STATE_GATE_V13 = False",
+              "MARKET_SINGLE_CLIENT_V14 = True",
+              "def fetch_marketwide_single_clients(",
+              "def _market_single_apply(",
+              "MARKET_SHADOW_PROXY_FAILOVER_V13_1 = True",
+              "MARKET_HISTORY_ASYNC_LIVE_V13_1 = True",
+          )
+          missing = [marker for marker in required_markers if marker not in source_text]
+          if missing:
+              raise RuntimeError(
+                  "The encrypted source is not the tested V14 version. "
+                  "Upload the updated ENC package first. Missing markers: " + repr(missing)
+              )
+          compile(source_text, str(source), "exec")
+          print("PER_SYMBOL_HISTORY_SOURCE_OK")
+          print("ASYNC_HISTORY_SOURCE_OK")
+          print("QUOTE_VALIDATION_SOURCE_OK")
+
+          spec = importlib.util.spec_from_file_location("nabz_marketwide_history_shadow", source)
+          module = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = module
+          spec.loader.exec_module(module)
+          assert module.MARKET_WIDE_ENABLED and not module.MARKET_WIDE_LIVE
+          assert not module.TELEGRAM_BOT_TOKEN
+          extra = os.environ.get("NABZ_SHADOW_EXTRA_PROXY", "").strip()
+          if extra:
+              parsed = urlsplit(extra)
+              if parsed.scheme not in ("http", "https", "socks4", "socks5", "socks5h") or not parsed.hostname or not parsed.port:
+                  raise RuntimeError("Invalid optional Shadow proxy format")
+              if extra not in module.TSETMC_PROXIES:
+                  module.TSETMC_PROXIES.append(extra)
+          print("SHADOW_PROXY_COUNT_V11", len(module.TSETMC_PROXIES), "extra_configured", bool(extra))
+          # Cache ONLY public per-instrument historical prices and volumes.
+          # Never copy the database, users, tokens, events or outboxes to cache.
+          cache_file = root / "runtime-shadow-history" / "public-history-v1.json"
+          columns = ("symbol", "date", "inscode", "heven", "price_min", "price_max",
+                     "price_yesterday", "price_first", "pclosing", "last_price", "trades",
+                     "volume", "value_rial", "finalized")
+
+          def restore_public_history(conn, today, latest):
+              if not cache_file.is_file():
+                  print("SHADOW_PUBLIC_HISTORY_CACHE_MISS")
+                  return
+              try:
+                  if cache_file.stat().st_size > 32*1024*1024:
+                      raise ValueError("size")
+                  data = json.loads(cache_file.read_text(encoding="utf-8"))
+                  if data.get("version") != 1 or data.get("columns") != list(columns):
+                      raise ValueError("schema")
+                  rows = data.get("rows", [])
+                  if not isinstance(rows,list) or len(rows)>150000:
+                      raise ValueError("rows")
+                  valid = []
+                  for r in rows:
+                      if not isinstance(r,list) or len(r)!=len(columns):
+                          continue
+                      symbol, day, code = r[:3]
+                      if (not isinstance(code,str) or not code.isdigit() or len(code)>24 or symbol!="MKT:"+code
+                              or type(day) is not int or not 20000101<=day<today or day>latest or r[-1]!=1):
+                          continue
+                      try:
+                          datetime.strptime(str(day), "%Y%m%d")
+                      except ValueError:
+                          continue
+                      if any(type(x) not in (int,float) or not math.isfinite(x) or x<0 for x in r[3:]):
+                          continue
+                      if r[8]<=0 or r[11]<=0:
+                          continue
+                      valid.append(tuple(r))
+                  with conn:
+                      before = conn.total_changes
+                      conn.executemany("INSERT OR IGNORE INTO daily("+",".join(columns)+") VALUES("+",".join("?" for _ in columns)+")", valid)
+                      inserted = conn.total_changes-before
+                      # Only reuse a baseline when cached rows include the latest
+                      # prior trading day and at least 20 actual traded sessions.
+                      conn.execute("""INSERT INTO meta(key,value)
+                          SELECT 'marketwide_history_symbol:'||inscode, CAST(? AS TEXT)
+                          FROM daily WHERE symbol='MKT:'||inscode AND date<? AND volume>0 AND pclosing>0
+                          GROUP BY inscode HAVING COUNT(DISTINCT date)>=20 AND MAX(date)=?
+                          ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                          WHERE CAST(meta.value AS INTEGER)<CAST(excluded.value AS INTEGER)""", (latest,today,latest))
+                  print("SHADOW_PUBLIC_HISTORY_CACHE_RESTORED", len(valid), "inserted", inserted)
+              except Exception as exc:
+                  print("SHADOW_PUBLIC_HISTORY_CACHE_REJECTED", type(exc).__name__)
+
+          def save_public_history(conn, today):
+              try:
+                  rows = [list(r) for r in conn.execute("SELECT "+",".join(columns)+
+                      " FROM daily WHERE symbol='MKT:'||inscode AND date<? AND volume>0 AND pclosing>0 AND finalized=1 ORDER BY date DESC LIMIT 150000", (today,))]
+                  if not rows:
+                      return
+                  cache_file.parent.mkdir(parents=True, exist_ok=True)
+                  temp = cache_file.with_suffix(".tmp")
+                  temp.write_text(json.dumps({"version":1,"columns":list(columns),"rows":rows}, separators=(",",":"), allow_nan=False), encoding="utf-8")
+                  temp.replace(cache_file)
+                  print("SHADOW_PUBLIC_HISTORY_CACHE_SAVED", len(rows))
+              except Exception as exc:
+                  print("SHADOW_PUBLIC_HISTORY_CACHE_SAVE_FAILED", type(exc).__name__)
+
+          conn = module.connect_db()
+          try:
+              today = int(module.tehran_now().strftime("%Y%m%d"))
+              baseline_dates = conn.execute(
+                  "SELECT COUNT(DISTINCT date) FROM daily WHERE date < ? AND volume > 0",
+                  (today,)
+              ).fetchone()[0]
+              if baseline_dates < 20:
+                  raise RuntimeError(f"Insufficient baseline dates in restored DB: {baseline_dates}")
+              print("RESTORED_DAILY_BASELINE_DATES", baseline_dates)
+              baseline_latest = conn.execute("SELECT MAX(date) FROM daily WHERE date<? AND volume>0 AND symbol NOT LIKE 'MKT:%'", (today,)).fetchone()[0]
+              if baseline_latest:
+                  restore_public_history(conn, today, int(baseline_latest))
+
+              assert module.MARKET_WIDE_ENABLED and not module.MARKET_WIDE_LIVE
+              assert not module.TELEGRAM_BOT_TOKEN
+              universe_count, changed = module.refresh_marketwide_universe(conn)
+              print("ORDINARY_SHARE_UNIVERSE", universe_count)
+              if universe_count < 250:
+                  raise RuntimeError("Market universe is incomplete")
+
+              # Compare the two CDN request variants, without mutating the live quote cache.
+              live_initial = dict(module.MARKET_WATCH_STATE["rows"])
+              try:
+                  params = {"market": 0, "industrialGroup": "", "showTraded": "false",
+                            "withBestLimits": "false", "hEven": 0, "RefID": 0}
+                  params.update({f"paperTypes[{i}]": i+1 for i in range(9)})
+                  payload = module._shadow_market_json(module.BASE_URL + "/ClosingPrice/GetMarketWatch?" + urlencode(params),
+                                                        "MarketWatchUniverseAudit", retry_transport=False)
+                  raw = module.unwrap_list(payload, ("marketwatch",))
+                  rows = [module._marketwatch_normalize_row(r) for r in raw]
+                  reference = {r["insCode"]: r for r in rows if r.get("insCode") and r.get("lVal18AFC")
+                               and r.get("yVal") in module.MARKET_ORDINARY_YVALS
+                               and not str(r.get("lVal18AFC", "")).strip().translate(str.maketrans("۲٢", "22")).endswith("2")}
+                  if not reference:
+                      print("UNIVERSE_AUDIT_NO_BOOK_UNAVAILABLE")
+                  else:
+                      missing = set(reference) - set(live_initial)
+                      print("UNIVERSE_AUDIT_NO_BOOK", json.dumps({
+                          "with_book": len(live_initial), "without_book": len(reference),
+                          "both": len(set(reference) & set(live_initial)),
+                          "only_without_book": len(missing),
+                          "only_with_book": len(set(live_initial) - set(reference)),
+                          "without_book_by_yval": dict(Counter(r["yVal"] for r in reference.values())),
+                          "missing_by_yval": dict(Counter(reference[c]["yVal"] for c in missing)),
+                          "missing_sample": [reference[c]["lVal18AFC"] for c in sorted(missing)[:30]],
+                          "raw_quote_schema": module._marketwatch_schema_audit(raw),
+                      }, ensure_ascii=False))
+              except Exception as exc:
+                  print("UNIVERSE_AUDIT_NO_BOOK_FAILED", type(exc).__name__)
+              # Reference snapshot is diagnostic only: never create signals for absent rows.
+              before_rowid = conn.execute("SELECT COALESCE(MAX(rowid),0) FROM market_engine_events").fetchone()[0]
+              before_events = conn.execute("SELECT COUNT(*) FROM market_engine_events").fetchone()[0]
+              before_live = conn.execute("SELECT COUNT(*) FROM market_engine_events WHERE mode='live'").fetchone()[0]
+              before_outbox = conn.execute("SELECT COUNT(*) FROM market_alert_outbox").fetchone()[0]
+              before_personal = conn.execute("SELECT COUNT(*) FROM bot_personal_outbox").fetchone()[0]
+              started = time.monotonic()
+              # Do not block market startup on hundreds of per-symbol history
+              # requests. Queue a bounded background batch; each live cycle
+              # continues it asynchronously through poll_marketwide_history.
+              seeded_days = 0
+              try:
+                  module.poll_marketwide_history(conn)
+                  print("HISTORY_BACKGROUND_PREFETCH_QUEUED_V13_1", True)
+              except Exception as exc:
+                  print("HISTORY_BACKGROUND_PREFETCH_FAILED_V13_1", type(exc).__name__)
+              save_public_history(conn, today)
+
+              print("HISTORY_WARMUP_DEFERRED_V13_1_SECONDS", round(time.monotonic()-started, 1))
+              latest_days = conn.execute(
+                  "SELECT DISTINCT date FROM daily WHERE date < ? AND volume > 0 ORDER BY date DESC LIMIT 25",
+                  (today,)
+              ).fetchall()
+              target_day = int(latest_days[0][0]) if latest_days else 0
+              latest_coverage = conn.execute(
+                  "SELECT COUNT(DISTINCT inscode) FROM daily WHERE symbol LIKE 'MKT:%' AND date=? AND volume>0 AND inscode IN (SELECT inscode FROM market_ordinary_universe WHERE active=1)",
+                  (target_day,)
+              ).fetchone()[0] if target_day else 0
+              symbols_20 = conn.execute(
+                  "SELECT COUNT(*) FROM (SELECT inscode FROM daily WHERE symbol LIKE 'MKT:%' AND date<? AND volume>0 AND inscode IN (SELECT inscode FROM market_ordinary_universe WHERE active=1) GROUP BY inscode HAVING COUNT(DISTINCT date)>=20)",
+                  (today,)
+              ).fetchone()[0]
+              symbols_50 = conn.execute(
+                  "SELECT COUNT(*) FROM (SELECT inscode FROM daily WHERE symbol LIKE 'MKT:%' AND date<? AND volume>0 AND inscode IN (SELECT inscode FROM market_ordinary_universe WHERE active=1) GROUP BY inscode HAVING COUNT(DISTINCT date)>=50)",
+                  (today,)
+              ).fetchone()[0]
+              rows_saved = conn.execute(
+                  "SELECT COUNT(*) FROM daily WHERE symbol LIKE 'MKT:%' AND volume>0"
+              ).fetchone()[0]
+              markers = conn.execute(
+                  "SELECT COUNT(*) FROM meta WHERE key LIKE 'marketwide_history_symbol:%' AND substr(key, instr(key, ':')+1) IN (SELECT inscode FROM market_ordinary_universe WHERE active=1)"
+              ).fetchone()[0]
+              done_days = conn.execute(
+                  "SELECT COUNT(*) FROM market_history_sync WHERE status='done'"
+              ).fetchone()[0]
+
+              after_events = conn.execute("SELECT COUNT(*) FROM market_engine_events").fetchone()[0]
+              after_outbox = conn.execute("SELECT COUNT(*) FROM market_alert_outbox").fetchone()[0]
+
+              print("HISTORY_TARGET_DAY", target_day)
+              print("HISTORY_SYMBOL_MARKERS", markers, "/", universe_count)
+              print("HISTORY_ROWS_SAVED", rows_saved)
+              print("LATEST_DAY_COVERAGE", latest_coverage, "/", universe_count)
+              print("SYMBOLS_WITH_20_SESSIONS", symbols_20, "/", universe_count)
+              print("SYMBOLS_WITH_50_SESSIONS", symbols_50, "/", universe_count)
+              print("HISTORY_DAYS_MARKED_DONE", done_days)
+              print("HISTORY_SYNC_RETURN", seeded_days)
+
+              if after_events != before_events or after_outbox != before_outbox:
+                  raise RuntimeError("Safety check failed: signal events or Telegram outbox changed.")
+              # Historical readiness is reported, not used to block live
+              # state/quote testing. Rules requiring a 20-session baseline
+              # remain ineligible for symbols without that baseline; no
+              # synthetic average or stale baseline is substituted.
+              history20_ratio = symbols_20 / max(1, universe_count)
+              latest_ratio = latest_coverage / max(1, universe_count)
+              print("HISTORY_BASELINE_READINESS_V13_1", json.dumps({
+                  "latest_day_coverage": latest_coverage,
+                  "latest_day_ratio": round(latest_ratio, 3),
+                  "symbols_20_sessions": symbols_20,
+                  "symbols_20_ratio": round(history20_ratio, 3),
+                  "symbols_50_sessions": symbols_50,
+                  "history_fetch_is_background": True,
+              }, ensure_ascii=False))
+              if history20_ratio < 0.90:
+                  print("HISTORY_BASELINE_WARNING_V13_1: avg20-dependent rules are eligible only for symbols with 20 valid prior sessions.")
+
+              print("HISTORY_WARMUP_DEFERRED_OK_V13_1", flush=True)
+
+              def session_second():
+                  n = module.tehran_now()
+                  return n.hour * 3600 + n.minute * 60 + n.second
+
+              if module.tehran_now().weekday() in (3, 4):
+                  raise RuntimeError("Not a scheduled trading weekday")
+              while session_second() < 9 * 3600:
+                  time.sleep(min(15, 9 * 3600 - session_second()))
+              if session_second() > 12 * 3600 + 24 * 60:
+                  raise RuntimeError("Not enough session time for live cycles")
+              # No per-symbol date warm-up or instrument-state gate.
+              print("MARKET_DATE_AND_STATE_GATE_DISABLED_V14", flush=True)
+              # Refresh full quotes after queuing the background history batch, not stale auction quotes.
+              module.MARKET_WATCH_STATE["last_full_refresh"] = 0
+              results = []
+              starts = []
+              volume_advances = []
+              last_volumes = {}
+              for i in range(11):
+                  if not 9 * 3600 <= session_second() <= 12 * 3600 + 30 * 60:
+                      raise RuntimeError("Trading session ended during live test")
+                  tick = time.monotonic()
+                  starts.append(tick)
+                  result = module.run_marketwide_engine_cycle(conn)
+                  print(f"SHADOW_CYCLE_{i+1}", result, flush=True)
+                  if result.get("mode") == "stale-feed":
+                      if result.get("processed") != 0 or result.get("events") != 0:
+                          raise RuntimeError("Unsafe stale-feed result")
+                      print("SHADOW_CYCLE_SKIPPED", i+1, "stale-feed", flush=True)
+                      volume_advances.append(0)
+                      last_volumes = {}
+                  elif result.get("mode") != "SHADOW" or not result.get("processed"):
+                      raise RuntimeError("Live shadow cycle unavailable")
+                  else:
+                      volumes = dict(module.MARKET_CLIENT_VOLUMES_V13)
+                      volume_advances.append(sum(v is not None and last_volumes.get(c) is not None and v > last_volumes[c]
+                                                 for c, v in volumes.items()))
+                      last_volumes = volumes
+                      # Compare only the public reference-symbol fields in the restored snapshot.
+                      # Its timestamp is included: this is NOT a simultaneous live comparison.
+                      for item in module.MARKET_SINGLE_LAST.values():
+                          symbol = module.fa_normalize(item["symbol"])
+                          if symbol not in ("لابسا", "وسدید", "فاراک"):
+                              continue
+                          ref = conn.execute("""SELECT captured_at,market_time,last_price,volume,
+                              real_buy_volume,real_sell_volume,legal_buy_volume,legal_sell_volume
+                              FROM client_intraday WHERE symbol=? AND date=?
+                              ORDER BY captured_at DESC LIMIT 1""", (symbol,today)).fetchone()
+                          print("LEGACY_REFERENCE_SNAPSHOT_V14", json.dumps({
+                              "symbol":symbol, "day":today,
+                              "legacy":dict(ref) if ref else None,
+                              "shadow":item, "simultaneous_verified":False}, ensure_ascii=False))
+                  results.append(result)
+                  if i < 10:
+                      time.sleep(max(0, 30 - (time.monotonic() - tick)))
+
+              last = results[-1]
+              print("FINAL_UNIVERSE", last["universe"])
+              for key in ("processed", "client_ready", "client_valid", "client_zero", "book_ready", "avg20_ready", "quote_ready", "client_signal_ready", "raw_volume_diff"):
+                  print("FINAL_" + key.upper(), last.get(key, 0), "/", last["universe"])
+              print("CYCLE_SECONDS", [round(r["elapsed"], 2) for r in results])
+              print("CYCLE_START_GAPS", [round(b-a, 2) for a,b in zip(starts,starts[1:])])
+              print("CYCLES_OVER_30S", sum(r["elapsed"] > 30 for r in results))
+              print("NEW_SHADOW_EVENTS", sum(r["events"] for r in results))
+              after_live = conn.execute("SELECT COUNT(*) FROM market_engine_events WHERE mode='live'").fetchone()[0]
+              after_outbox = conn.execute("SELECT COUNT(*) FROM market_alert_outbox").fetchone()[0]
+              after_personal = conn.execute("SELECT COUNT(*) FROM bot_personal_outbox").fetchone()[0]
+              print("NEW_LIVE_EVENTS", after_live-before_live)
+              print("OUTBOX_ROWS_ADDED", after_outbox-before_outbox)
+              print("PERSONAL_OUTBOX_ROWS_ADDED", after_personal-before_personal)
+              assert (after_live, after_outbox, after_personal) == (before_live, before_outbox, before_personal)
+              # Audit every event created in this run, not historical shadow events.
+              counts = Counter()
+              stages = Counter()
+              interval_seen = set()
+              repeated = []
+              prior_end = {}
+              overlaps = []
+              event_count = 0
+              for event in conn.execute("SELECT inscode,symbol,body FROM market_engine_events WHERE rowid>? AND mode='shadow' ORDER BY rowid", (before_rowid,)):
+                  body = json.loads(event["body"])
+                  event_count += 1
+                  for sig in body.get("signals", []):
+                      n, side = sig["number"], sig["side"]
+                      m = sig.get("metrics") or {}
+                      counts[str(n)] += 1
+                      if body.get("instrument_state") != "not_checked":
+                          raise RuntimeError("UNEXPECTED_V14_STATE_GATE")
+                      if n == 7:
+                          before, after = m.get("before"), m.get("after")
+                          if before is None or after is None or before < 0 or after < 0:
+                              raise RuntimeError("RULE7_INVALID_QUEUE_FIELDS")
+                          if before > 0 and abs(after-before)*4 < before:
+                              raise RuntimeError("RULE7_BELOW_25_PERCENT")
+                          if before == 0 and not (after > 0 and m.get("formation")):
+                              raise RuntimeError("RULE7_INVALID_ZERO_BASE")
+                      if n == 6:
+                          stages[str(m.get("stage"))] += 1
+                      # Stage 20 and 50 are allowed to overlap within a volume episode.
+                      family = (event["inscode"], n, side, m.get("stage") if n == 6 else m.get("price") if n == 8 else None)
+                      interval = family + (sig["start"], sig["end"])
+                      if interval in interval_seen:
+                          repeated.append(interval)
+                      interval_seen.add(interval)
+                      if family in prior_end and sig["start"] < prior_end[family] - 0.001:
+                          overlaps.append(interval)
+                      prior_end[family] = max(prior_end.get(family, 0), sig["end"])
+                      print("SHADOW_SIGNAL", json.dumps({"symbol": event["symbol"], "number": n,
+                            "side": side, "start": sig["start"], "end": sig["end"], "metrics": m}, ensure_ascii=False))
+              print("EVENT_ROWS_AUDITED", event_count)
+              print("SIGNAL_COUNTS_BY_RULE", {str(n): counts[str(n)] for n in range(1,11)})
+              print("RULE6_STAGE_COUNTS", dict(stages))
+              print("EXACT_DUPLICATE_SIGNAL_INTERVALS", len(repeated))
+              if repeated:
+                  raise RuntimeError("DUPLICATE_SIGNAL_INTERVALS_V13")
+              print("SAME_FAMILY_OVERLAP_REVIEW", len(overlaps), overlaps[:10])
+              # V14 denominators include zero-volume ordinary shares; no state gate.
+              coverage = [r.get("client_valid",0) / max(1,r["universe"]) for r in results]
+              processed = [r.get("processed",0) / max(1,r["universe"]) for r in results]
+              eligible = [r.get("client_signal_ready",0) / max(1,r.get("client_ready",0)) for r in results]
+              history = [r.get("avg20_ready",0) / max(1,r["universe"]) for r in results]
+              print("CLIENT_VOLUME_ADVANCES_BY_CYCLE", volume_advances)
+              print("CLIENT_BALANCE_COVERAGE_BY_CYCLE_V14", [round(x,3) for x in coverage])
+              print("PROCESSED_COVERAGE_BY_CYCLE_V14", [round(x,3) for x in processed])
+              print("POSITIVE_CLIENT_ELIGIBILITY_BY_CYCLE_V14", [round(x,3) for x in eligible])
+              print("AVG20_READINESS_BY_CYCLE_V14", [round(x,3) for x in history])
+              print("ZERO_VOLUME_BY_CYCLE_V14", [r.get("client_zero",0) for r in results])
+              print("MARKETWATCH_VOLUME_DIFF_BY_CYCLE_V14", [r.get("raw_volume_diff",0) for r in results])
+              print("REFERENCE_AND_RULE8_9_10_ALIGNMENT_REQUIRES_REVIEW")
+              failures = []
+              skipped = [i+1 for i,r in enumerate(results) if r.get("mode") != "SHADOW"]
+              print("STALE_OR_SKIPPED_CYCLES", skipped)
+              if skipped: failures.append("stale_or_skipped_cycles")
+              if min(coverage,default=0)<0.90: failures.append("balanced_client_coverage_below_90pct")
+              if min(processed,default=0)<0.90: failures.append("processed_coverage_below_90pct")
+              if min(eligible,default=0)<0.90: failures.append("positive_client_eligibility_below_90pct")
+              if sum(volume_advances)==0: failures.append("no_observed_client_volume_advance")
+              if any(r["elapsed"]>30 for r in results): failures.append("cycle_exceeded_30s")
+              if any(b-a>31 for a,b in zip(starts,starts[1:])): failures.append("start_gap_exceeded_31s")
+              print("V14_LIVE_ACCEPTANCE_FAILURES", failures)
+              if failures:
+                  raise RuntimeError("V14 live data/cadence not accepted: " + repr(failures))
+              print("V14_LIVE_DATA_CADENCE_ACCEPTANCE_OK")
+              print("MARKETWIDE_SHADOW_TEST_COMPLETED")
+          finally:
+              if 'today' in locals():
+                  save_public_history(conn, today)
+              module.SERVICE_STOP.set()
+              conn.close()
+          PY
+
+      - name: Save independent public Shadow history cache
+        if: always() && hashFiles('runtime-shadow-history/public-history-v1.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: runtime-shadow-history/public-history-v1.json
+          key: nabz-shadow-public-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Remove temporary decrypted source
+        if: always()
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/nabz-private" runtime-shadow runtime-shadow-history runtime
