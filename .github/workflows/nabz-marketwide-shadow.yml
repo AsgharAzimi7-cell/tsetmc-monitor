@@ -1,4 +1,4 @@
-name: NABZ Marketwide Shadow V15-RC1
+name: NABZ Marketwide Shadow V15-RC2
 
 on:
   workflow_dispatch:
@@ -37,7 +37,7 @@ jobs:
           python-version: '3.12'
       - name: Install dependencies
         run: python -m pip install -r requirements.txt "requests[socks]"
-      - name: Decrypt and verify exact V15-RC1 package
+      - name: Decrypt and verify exact V15-RC2 package
         env:
           NABZ_CODE_KEY: ${{ secrets.NABZ_CODE_KEY }}
         shell: bash
@@ -66,8 +66,8 @@ jobs:
           }
           try:
               key = decode_key(os.environ.pop('NABZ_CODE_KEY'))
-              payload = decrypt(Path('collector_source_v15_rc1_test.enc').read_bytes(), key)
-              if hashlib.sha256(payload).hexdigest() != '71e2d4b1ae04b2bbd8d02c981c2b0bfa08babd736568eab34720e191b17cd0ab':
+              payload = decrypt(Path('collector_source_v15_rc2_test.enc').read_bytes(), key)
+              if hashlib.sha256(payload).hexdigest() != '2a2d6f3586cb5c78a8e46b87be60954760b717a0ad92344922f73a251a3f308c':
                   raise ValueError('Unexpected package digest')
               with zipfile.ZipFile(io.BytesIO(payload)) as z:
                   entries = z.infolist()
@@ -84,11 +84,11 @@ jobs:
                   for name in expected:
                       if name.endswith('.py'):
                           compile((target / name).read_bytes(), name, 'exec')
-              print('V15_RC1_PACKAGE_VERIFIED')
+              print('V15_RC2_PACKAGE_VERIFIED')
           except Exception:
-              raise SystemExit('V15_RC1_PACKAGE_REJECTED: verify exact original ZIP, ENC name and existing code key.') from None
+              raise SystemExit('V15_RC2_PACKAGE_REJECTED: verify exact original ZIP, ENC name and existing code key.') from None
           PY
-      - name: Run V15-RC1 offline regression tests
+      - name: Run V15-RC2 offline regression tests
         shell: bash
         run: |
           set -eu
@@ -195,7 +195,7 @@ jobs:
                       # Only reuse a baseline when cached rows include the latest
                       # prior trading day and at least 20 actual traded sessions.
                       conn.execute("""INSERT INTO meta(key,value)
-                          SELECT 'marketwide_history_symbol:'||inscode, CAST(? AS TEXT)
+                          SELECT 'marketwide_history_v15:'||inscode, CAST(? AS TEXT)
                           FROM daily WHERE symbol='MKT:'||inscode AND date<? AND volume>0 AND pclosing>0
                           GROUP BY inscode HAVING COUNT(DISTINCT date)>=20 AND MAX(date)=?
                           ON CONFLICT(key) DO UPDATE SET value=excluded.value
@@ -257,6 +257,38 @@ jobs:
                   if i < 10: time.sleep(max(0,30-(time.monotonic()-start)))
               print('V15_SHADOW_SUMMARY',json.dumps({'cycles':len(results),'requested':11,'over_30s':sum(r.get('total_elapsed',999)>30 for r in results),'fully_verified_watchlist_cycles':sum(r.get('legacy_archive_ready',0)==len(module.SYMBOLS) for r in results),'verified_quote_client_by_cycle':[r.get('verified_quote_client',0) for r in results],'universe_by_cycle':[r.get('universe',0) for r in results],'avg20_ready_by_cycle':[r.get('avg20_ready',0) for r in results]},ensure_ascii=False),flush=True)
               save_public_history(conn,today)
+              print('V15_RC2_STREAM_SUMMARY',json.dumps({
+                  'official_quote_ready':[r.get('official_quote_ready',0) for r in results],
+                  'independent_client_ready':[r.get('independent_client_ready',0) for r in results],
+                  'independent_pair_ready':[r.get('independent_pair_ready',0) for r in results],
+                  'legacy_quote_ready':[r.get('legacy_quote_ready',0) for r in results],
+                  'legacy_client_ready':[r.get('legacy_client_ready',0) for r in results],
+                  'legacy_book_ready':[r.get('legacy_book_ready',0) for r in results],
+                  'quote_reasons':[r.get('stream_quote_reasons',{}) for r in results]},ensure_ascii=False),flush=True)
+              # Compare last raw observations with independent official reference for three symbols.
+              # Do not treat different receipt times as identical exchange snapshots.
+              for code,row in module.MARKET_WATCH_STATE['rows'].items():
+                  if module.fa_normalize(str(row.get('lVal18AFC',''))) not in ('لابسا','فاراک','وسدید'):
+                      continue
+                  fields=('dEven','hEven','qTotTran5J','qTotCap','zTotTran','pDrCotVal','pClosing','priceFirst','priceMin','priceMax','priceYesterday')
+                  print('V15_RC2_RAW_REFERENCE',json.dumps({'symbol':row.get('lVal18AFC'),'bulk':{k:row.get(k) for k in fields}},ensure_ascii=False),flush=True)
+                  if time.monotonic()<module.MARKET_V8_BACKGROUND_PAUSE:
+                      break
+                  try:
+                      response=module.tsetmc_session().get(module.BASE_URL+f'/ClosingPrice/GetClosingPriceInfo/{code}',timeout=(3,3))
+                      if response.status_code in (403,429) or module.blocked_response(response.text):
+                          module._v8_pause_background(); print('V15_RC2_REFERENCE_RESTRICTED',response.status_code); break
+                      if response.status_code!=200:
+                          print('V15_RC2_REFERENCE_UNAVAILABLE',response.status_code); continue
+                      raw=response.json().get('closingPriceInfo')
+                      if not isinstance(raw,dict):
+                          print('V15_RC2_REFERENCE_UNAVAILABLE','schema'); continue
+                      ref=module._marketwatch_normalize_row(raw)
+                      print('V15_RC2_REFERENCE_COMPARE',json.dumps({'symbol':row.get('lVal18AFC'),'bulk':{k:row.get(k) for k in fields},'single':{k:ref.get(k) for k in fields},'note':'independent later observation'},ensure_ascii=False),flush=True)
+                  except Exception as exc:
+                      print('V15_RC2_REFERENCE_UNAVAILABLE',type(exc).__name__)
+              if not results or any(r.get('independent_client_ready',0)<.90*max(1,r.get('universe',0)) for r in results):
+                  raise RuntimeError('V15 RC2 marketwide client coverage below 90%; review stream summary and transport errors')
               if len(results)!=11 or any(r.get('total_elapsed',999)>30 or r.get('legacy_archive_ready',0)!=len(module.SYMBOLS) or r.get('mode')!='SHADOW' for r in results):
                   raise RuntimeError('V15 shadow cadence/watchlist coverage not accepted')
           finally:
@@ -267,7 +299,7 @@ jobs:
                   if executor is not None: executor.shutdown(wait=True,cancel_futures=True)
           PY
       - name: Save public historical data cache only
-        if: success()
+        if: always() && hashFiles('runtime-shadow-history/public-history-v1.json') != ''
         uses: actions/cache/save@v4
         with:
           path: runtime-shadow-history/public-history-v1.json
