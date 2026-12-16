@@ -1,109 +1,195 @@
-name: NABZ Marketwide Shadow V15-RC1
+name: TSETMC Automatic Collector
 
 on:
+  schedule:
+    # UTC; all seven days. No planned handoff during the Tehran market session.
+    # Tehran handoffs: 03:17, 07:37, 12:55, 17:47, 22:37.
+    - cron: '7 4 * * *'
+    - cron: '25 9 * * *'
+    - cron: '17 14 * * *'
+    - cron: '7 19 * * *'
+    - cron: '47 23 * * *'
+    # One fallback trigger per handoff, ten minutes later; same serialized group.
+    - cron: '17 4 * * *'
+    - cron: '35 9 * * *'
+    - cron: '27 14 * * *'
+    - cron: '17 19 * * *'
+    - cron: '57 23 * * *'
   workflow_dispatch:
+    inputs:
+      migrate_v3:
+        description: 'First V4 run only: restore latest encrypted V3 database'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+  actions: read
 
+# Same group as V3; never cancel a running database writer to start another.
 concurrency:
-  group: nabz-marketwide-shadow
+  group: nabz-collector
   cancel-in-progress: false
 
 jobs:
-  shadow:
+  collect:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 350
     env:
+      NABZ_DATA_DIR: ${{ github.workspace }}/runtime
       PYTHONUNBUFFERED: '1'
-      NABZ_REQUIRE_EXISTING_DB: '0'
-      NABZ_MARKETWIDE_ENABLED: '1'
-      NABZ_MARKETWIDE_LIVE: '0'
-      NABZ_V15_PUBLISH: '0'
-      COLLECTOR_MODE: '0'
-      COLLECTOR_CONTINUOUS: '0'
-      TELEGRAM_BOT_TOKEN: ''
-      TELEGRAM_CHAT_ID: ''
-      TELEGRAM_CHANNEL_ID: ''
-      TELEGRAM_ADMIN_INBOX_ID: ''
-      SNAPSHOT_SECONDS: '30'
     steps:
       - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install dependencies
-        run: python -m pip install -r requirements.txt
-      - name: Decrypt and verify exact V15-RC1 package
+      - run: pip install -r requirements.txt
+      - name: Install Amiri font for Persian flow charts
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -eu
+          if ! fc-list | grep -F 'Amiri:' >/dev/null; then
+            sudo apt-get install -y --no-install-recommends fonts-hosny-amiri || {
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends fonts-hosny-amiri
+            }
+          fi
+          python - <<'PYFONT'
+          from PIL import ImageFont, features
+          assert features.check_feature('raqm'), 'Pillow RAQM unavailable'
+          for name in ('Amiri-Regular.ttf', 'Amiri-Bold.ttf'):
+              font = ImageFont.truetype(name, 24)
+              assert font.getname()[0] == 'Amiri', font.getname()
+              print('Verified chart font:', font.getname())
+          PYFONT
+      - name: Unlock private collector in runner temporary directory
         env:
           NABZ_CODE_KEY: ${{ secrets.NABZ_CODE_KEY }}
         shell: bash
         run: |
           set -eu
           umask 077
-          python - <<'PY'
-          import hashlib
-          import io
-          import os
-          import sys
-          import zipfile
-          from pathlib import Path
-          # Reuse the existing AES-GCM implementation without changing the
-          # production helper's older ZIP member allowlist.
-          sys.path.insert(0, str(Path.cwd() / 'github_support'))
-          from source_crypto import decode_key, decrypt
-          target = Path(os.environ['RUNNER_TEMP']) / 'nabz-private-v15'
-          expected = {
-              'tsetmc.current-reference.yml', 'test_v15.py', 'TEST_RESULTS.txt',
-              'TSETMC_COLLECTOR_FINAL_V4.py', 'README_FA.txt', 'shadow_check_v15.py',
-              'github_support/state.py', 'github_support/health.py',
-              'TOPKISH_SHTABRIZ_HISTORY_20261201_225050.zip',
-              'FIVE_SYMBOLS_HISTORY_20261204_133618.zip',
-              'FAZAR_SHARANOL_MOJ_FASOOJ_KAZAR_HISTORY_20261205_214444.zip',
-          }
-          try:
-              key = decode_key(os.environ.pop('NABZ_CODE_KEY'))
-              payload = decrypt(Path('collector_source_v15_rc1_test.enc').read_bytes(), key)
-              if hashlib.sha256(payload).hexdigest() != '71e2d4b1ae04b2bbd8d02c981c2b0bfa08babd736568eab34720e191b17cd0ab':
-                  raise ValueError('Unexpected package digest')
-              with zipfile.ZipFile(io.BytesIO(payload)) as z:
-                  entries = z.infolist()
-                  if len(entries) != len(expected) or set(z.namelist()) != expected:
-                      raise ValueError('Unexpected package members')
-                  if any(i.is_dir() or i.file_size > 20 * 1024 * 1024 for i in entries):
-                      raise ValueError('Invalid package size')
-                  target.mkdir(mode=0o700, exist_ok=False)
-                  for name in sorted(expected):
-                      dst = target / name
-                      dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                      with dst.open('xb') as f:
-                          f.write(z.read(name))
-                  for name in expected:
-                      if name.endswith('.py'):
-                          compile((target / name).read_bytes(), name, 'exec')
-              print('V15_RC1_PACKAGE_VERIFIED')
-          except Exception:
-              raise SystemExit('V15_RC1_PACKAGE_REJECTED: verify exact original ZIP, ENC name and existing code key.') from None
-          PY
-      - name: Run V15-RC1 offline regression tests
-        shell: bash
-        run: |
-          set -eu
-          cd "$RUNNER_TEMP/nabz-private-v15"
-          python test_v15.py
-      - name: Run eleven isolated marketwide live cycles
+          if [[ -f TSETMC_COLLECTOR_FINAL_V4.py ]]; then
+            echo 'Remove the old plaintext collector from the public repository first.'
+            exit 1
+          fi
+          python github_support/source_crypto.py open collector_source.enc "$RUNNER_TEMP/nabz-private"
+      - name: Restore database and latest report
+        id: restore
         env:
+          GH_TOKEN: ${{ github.token }}
+          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
+          MIGRATE_V3: ${{ inputs.migrate_v3 || false }}
+        run: python github_support/state.py restore
+      - name: Run collector and 24h bot (one time slice)
+        id: service
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+          TELEGRAM_ADMIN_INBOX_ID: ${{ secrets.TELEGRAM_ADMIN_INBOX_ID }}
           TSETMC_PROXY: ${{ secrets.TSETMC_PROXY }}
           TSETMC_PROXIES: ${{ secrets.TSETMC_PROXIES }}
+          TELEGRAM_CHANNEL_USERNAME: NabzTablo
           NABZ_MARKET_HOLIDAYS: ${{ vars.NABZ_MARKET_HOLIDAYS }}
+          COLLECTOR_MODE: '1'
+          COLLECTOR_CONTINUOUS: '1'
+          NABZ_REQUIRE_EXISTING_DB: '1'
+          SNAPSHOT_SECONDS: '30'
+          HEAVY_REFRESH_SECONDS: '300'
         shell: bash
         run: |
           set -eu
-          cd "$RUNNER_TEMP/nabz-private-v15"
-          python shadow_check_v15.py --cycles 11
-      - name: Remove decrypted private source
+          umask 077
+          gate=$(python github_support/state.py gate)
+          if [[ "$gate" == 0 ]]; then echo "Maintenance pause: use Run workflow to resume"; exit 0; fi
+          seconds=$(python github_support/state.py seconds)
+          echo "Time slice until next scheduled handoff: $seconds seconds"
+          if [[ "$seconds" == 0 ]]; then echo "Handoff boundary; save restored state only"; exit 0; fi
+          # Release is persistent; runner copy is disposable and never included in state.
+          export NABZ_ARCHIVE_ENC="$RUNNER_TEMP/nabz-history/nabz-market-history.enc"
+          mkdir -p "$(dirname "$NABZ_ARCHIVE_ENC")"
+          rm -f "$NABZ_ARCHIVE_ENC.failed"
+          (
+            if timeout 240s gh release download nabz-history-v1 --repo "$GITHUB_REPOSITORY" --pattern nabz-market-history.enc --output "$NABZ_ARCHIVE_ENC.part"; then
+              mv "$NABZ_ARCHIVE_ENC.part" "$NABZ_ARCHIVE_ENC"
+              echo 'Historical release downloaded'
+            else
+              rm -f "$NABZ_ARCHIVE_ENC.part"
+              touch "$NABZ_ARCHIVE_ENC.failed"
+              echo 'Historical release unavailable; own data remains active'
+            fi
+          ) &
+          archive_pid=$!
+          unset GH_TOKEN
+          # Read-only health diagnostics, independent of encrypted collector source.
+          python -u github_support/health.py monitor --period 300 &
+          health_pid=$!
+          cleanup_health() { kill "$health_pid" "$archive_pid" 2>/dev/null || true; wait "$health_pid" 2>/dev/null || true; wait "$archive_pid" 2>/dev/null || true; }
+          trap cleanup_health EXIT
+          # At most one restart after a process failure, inside the ORIGINAL time slice.
+          # Do not retry a manual maintenance stop or cross the next scheduled boundary.
+          end=$((SECONDS + seconds))
+          for attempt in 1 2; do
+            remaining=$((end - SECONDS))
+            if (( remaining <= 0 )); then echo 'Scheduled handoff'; exit 0; fi
+            set +e
+            timeout --signal=TERM --kill-after=480s "${remaining}s" python -u "$RUNNER_TEMP/nabz-private/TSETMC_COLLECTOR_FINAL_V4.py"
+            rc=$?
+            set -e
+            if [[ "$rc" == 124 ]]; then echo 'Scheduled handoff'; exit 0; fi
+            if [[ -f "$NABZ_DATA_DIR/.saveandstop" ]]; then echo 'Maintenance stop'; exit "$rc"; fi
+            if [[ "$(GITHUB_EVENT_NAME=schedule python github_support/state.py gate)" == 0 ]]; then echo 'Maintenance pause'; exit "$rc"; fi
+            if [[ "$rc" == 0 ]] && (( end - SECONDS <= 5 )); then echo 'Scheduled handoff'; exit 0; fi
+            echo "Collector exited early: rc=$rc attempt=$attempt"
+            if (( attempt == 2 || end - SECONDS <= 35 )); then
+              if [[ "$rc" == 0 ]]; then exit 1; else exit "$rc"; fi
+            fi
+            sleep 30
+          done
+      - name: Remove temporary private source
         if: always()
         shell: bash
-        run: rm -rf -- "$RUNNER_TEMP/nabz-private-v15"
+        run: rm -rf -- "$RUNNER_TEMP/nabz-private" "$RUNNER_TEMP/nabz-history"
+      - name: Encrypt database and latest report
+        id: seal
+        if: "!cancelled() && steps.restore.outcome == 'success'"
+        env:
+          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
+        run: python github_support/state.py seal
+      - name: Save encrypted state
+        id: save_state
+        if: "!cancelled() && steps.seal.outcome == 'success'"
+        uses: actions/upload-artifact@v4
+        with:
+          name: nabz-state-v4-${{ github.run_id }}-${{ github.run_attempt }}
+          path: handoff/*.gpg
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save new Excel reports
+        if: "!cancelled() && steps.seal.outcome == 'success'"
+        uses: actions/upload-artifact@v4
+        with:
+          name: tsetmc-reports-${{ github.run_id }}-${{ github.run_attempt }}
+          path: new-reports/*.xlsx
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Confirm safe stop to admin
+        if: "!cancelled() && steps.restore.outcome == 'success'"
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          STATE_SAVED: ${{ steps.save_state.outcome }}
+        run: python github_support/state.py notify
+      - name: Notify admin of failed execution (best effort)
+        if: "!cancelled() && failure()"
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python github_support/health.py notify-failure
+        continue-on-error: true
