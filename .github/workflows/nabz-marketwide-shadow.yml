@@ -1,195 +1,278 @@
-name: TSETMC Automatic Collector
+name: NABZ Marketwide Shadow V15-RC1
 
 on:
-  schedule:
-    # UTC; all seven days. No planned handoff during the Tehran market session.
-    # Tehran handoffs: 03:17, 07:37, 12:55, 17:47, 22:37.
-    - cron: '7 4 * * *'
-    - cron: '25 9 * * *'
-    - cron: '17 14 * * *'
-    - cron: '7 19 * * *'
-    - cron: '47 23 * * *'
-    # One fallback trigger per handoff, ten minutes later; same serialized group.
-    - cron: '17 4 * * *'
-    - cron: '35 9 * * *'
-    - cron: '27 14 * * *'
-    - cron: '17 19 * * *'
-    - cron: '57 23 * * *'
   workflow_dispatch:
-    inputs:
-      migrate_v3:
-        description: 'First V4 run only: restore latest encrypted V3 database'
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   contents: read
   actions: read
 
-# Same group as V3; never cancel a running database writer to start another.
 concurrency:
-  group: nabz-collector
+  group: nabz-marketwide-shadow
   cancel-in-progress: false
 
 jobs:
-  collect:
-    if: github.ref == 'refs/heads/main'
+  shadow:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 40
     env:
-      NABZ_DATA_DIR: ${{ github.workspace }}/runtime
       PYTHONUNBUFFERED: '1'
+      NABZ_REQUIRE_EXISTING_DB: '0'
+      NABZ_MARKETWIDE_ENABLED: '1'
+      NABZ_MARKETWIDE_LIVE: '0'
+      NABZ_V15_PUBLISH: '0'
+      COLLECTOR_MODE: '0'
+      COLLECTOR_CONTINUOUS: '0'
+      TELEGRAM_BOT_TOKEN: ''
+      TELEGRAM_CHAT_ID: ''
+      TELEGRAM_CHANNEL_ID: ''
+      TELEGRAM_ADMIN_INBOX_ID: ''
+      SNAPSHOT_SECONDS: '30'
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install -r requirements.txt
-      - name: Install Amiri font for Persian flow charts
-        continue-on-error: true
-        timeout-minutes: 3
-        shell: bash
-        run: |
-          set -eu
-          if ! fc-list | grep -F 'Amiri:' >/dev/null; then
-            sudo apt-get install -y --no-install-recommends fonts-hosny-amiri || {
-              sudo apt-get update
-              sudo apt-get install -y --no-install-recommends fonts-hosny-amiri
-            }
-          fi
-          python - <<'PYFONT'
-          from PIL import ImageFont, features
-          assert features.check_feature('raqm'), 'Pillow RAQM unavailable'
-          for name in ('Amiri-Regular.ttf', 'Amiri-Bold.ttf'):
-              font = ImageFont.truetype(name, 24)
-              assert font.getname()[0] == 'Amiri', font.getname()
-              print('Verified chart font:', font.getname())
-          PYFONT
-      - name: Unlock private collector in runner temporary directory
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt "requests[socks]"
+      - name: Decrypt and verify exact V15-RC1 package
         env:
           NABZ_CODE_KEY: ${{ secrets.NABZ_CODE_KEY }}
         shell: bash
         run: |
           set -eu
           umask 077
-          if [[ -f TSETMC_COLLECTOR_FINAL_V4.py ]]; then
-            echo 'Remove the old plaintext collector from the public repository first.'
-            exit 1
-          fi
-          python github_support/source_crypto.py open collector_source.enc "$RUNNER_TEMP/nabz-private"
-      - name: Restore database and latest report
-        id: restore
+          python - <<'PY'
+          import hashlib
+          import io
+          import os
+          import sys
+          import zipfile
+          from pathlib import Path
+          # Reuse the existing AES-GCM implementation without changing the
+          # production helper's older ZIP member allowlist.
+          sys.path.insert(0, str(Path.cwd() / 'github_support'))
+          from source_crypto import decode_key, decrypt
+          target = Path(os.environ['RUNNER_TEMP']) / 'nabz-private-v15'
+          expected = {
+              'tsetmc.current-reference.yml', 'test_v15.py', 'TEST_RESULTS.txt',
+              'TSETMC_COLLECTOR_FINAL_V4.py', 'README_FA.txt', 'shadow_check_v15.py',
+              'github_support/state.py', 'github_support/health.py',
+              'TOPKISH_SHTABRIZ_HISTORY_20261201_225050.zip',
+              'FIVE_SYMBOLS_HISTORY_20261204_133618.zip',
+              'FAZAR_SHARANOL_MOJ_FASOOJ_KAZAR_HISTORY_20261205_214444.zip',
+          }
+          try:
+              key = decode_key(os.environ.pop('NABZ_CODE_KEY'))
+              payload = decrypt(Path('collector_source_v15_rc1_test.enc').read_bytes(), key)
+              if hashlib.sha256(payload).hexdigest() != '71e2d4b1ae04b2bbd8d02c981c2b0bfa08babd736568eab34720e191b17cd0ab':
+                  raise ValueError('Unexpected package digest')
+              with zipfile.ZipFile(io.BytesIO(payload)) as z:
+                  entries = z.infolist()
+                  if len(entries) != len(expected) or set(z.namelist()) != expected:
+                      raise ValueError('Unexpected package members')
+                  if any(i.is_dir() or i.file_size > 20 * 1024 * 1024 for i in entries):
+                      raise ValueError('Invalid package size')
+                  target.mkdir(mode=0o700, exist_ok=False)
+                  for name in sorted(expected):
+                      dst = target / name
+                      dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                      with dst.open('xb') as f:
+                          f.write(z.read(name))
+                  for name in expected:
+                      if name.endswith('.py'):
+                          compile((target / name).read_bytes(), name, 'exec')
+              print('V15_RC1_PACKAGE_VERIFIED')
+          except Exception:
+              raise SystemExit('V15_RC1_PACKAGE_REJECTED: verify exact original ZIP, ENC name and existing code key.') from None
+          PY
+      - name: Run V15-RC1 offline regression tests
+        shell: bash
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/nabz-private-v15"
+          python test_v15.py
+      - name: Restore production snapshot into disposable runner
         env:
+          NABZ_DATA_DIR: ${{ runner.temp }}/nabz-v15-restore
           GH_TOKEN: ${{ github.token }}
           NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
-          MIGRATE_V3: ${{ inputs.migrate_v3 || false }}
+          MIGRATE_V3: 'false'
+        shell: bash
         run: python github_support/state.py restore
-      - name: Run collector and 24h bot (one time slice)
-        id: service
+      - name: Restore public historical data cache only
+        uses: actions/cache/restore@v4
+        with:
+          path: runtime-shadow-history/public-history-v1.json
+          key: nabz-v15-public-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            nabz-v15-public-history-v1-
+            nabz-shadow-public-history-v1-
+          fail-on-cache-miss: false
+      - name: Run eleven isolated marketwide live cycles
         env:
-          GH_TOKEN: ${{ github.token }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
-          TELEGRAM_ADMIN_INBOX_ID: ${{ secrets.TELEGRAM_ADMIN_INBOX_ID }}
+          NABZ_DATA_DIR: ${{ runner.temp }}/nabz-v15-shadow
+          NABZ_REQUIRE_EXISTING_DB: '1'
           TSETMC_PROXY: ${{ secrets.TSETMC_PROXY }}
           TSETMC_PROXIES: ${{ secrets.TSETMC_PROXIES }}
-          TELEGRAM_CHANNEL_USERNAME: NabzTablo
+          NABZ_SHADOW_EXTRA_PROXY: ${{ secrets.NABZ_SHADOW_EXTRA_PROXY }}
           NABZ_MARKET_HOLIDAYS: ${{ vars.NABZ_MARKET_HOLIDAYS }}
-          COLLECTOR_MODE: '1'
-          COLLECTOR_CONTINUOUS: '1'
-          NABZ_REQUIRE_EXISTING_DB: '1'
-          SNAPSHOT_SECONDS: '30'
-          HEAVY_REFRESH_SECONDS: '300'
         shell: bash
         run: |
           set -eu
           umask 077
-          gate=$(python github_support/state.py gate)
-          if [[ "$gate" == 0 ]]; then echo "Maintenance pause: use Run workflow to resume"; exit 0; fi
-          seconds=$(python github_support/state.py seconds)
-          echo "Time slice until next scheduled handoff: $seconds seconds"
-          if [[ "$seconds" == 0 ]]; then echo "Handoff boundary; save restored state only"; exit 0; fi
-          # Release is persistent; runner copy is disposable and never included in state.
-          export NABZ_ARCHIVE_ENC="$RUNNER_TEMP/nabz-history/nabz-market-history.enc"
-          mkdir -p "$(dirname "$NABZ_ARCHIVE_ENC")"
-          rm -f "$NABZ_ARCHIVE_ENC.failed"
-          (
-            if timeout 240s gh release download nabz-history-v1 --repo "$GITHUB_REPOSITORY" --pattern nabz-market-history.enc --output "$NABZ_ARCHIVE_ENC.part"; then
-              mv "$NABZ_ARCHIVE_ENC.part" "$NABZ_ARCHIVE_ENC"
-              echo 'Historical release downloaded'
-            else
-              rm -f "$NABZ_ARCHIVE_ENC.part"
-              touch "$NABZ_ARCHIVE_ENC.failed"
-              echo 'Historical release unavailable; own data remains active'
-            fi
-          ) &
-          archive_pid=$!
-          unset GH_TOKEN
-          # Read-only health diagnostics, independent of encrypted collector source.
-          python -u github_support/health.py monitor --period 300 &
-          health_pid=$!
-          cleanup_health() { kill "$health_pid" "$archive_pid" 2>/dev/null || true; wait "$health_pid" 2>/dev/null || true; wait "$archive_pid" 2>/dev/null || true; }
-          trap cleanup_health EXIT
-          # At most one restart after a process failure, inside the ORIGINAL time slice.
-          # Do not retry a manual maintenance stop or cross the next scheduled boundary.
-          end=$((SECONDS + seconds))
-          for attempt in 1 2; do
-            remaining=$((end - SECONDS))
-            if (( remaining <= 0 )); then echo 'Scheduled handoff'; exit 0; fi
-            set +e
-            timeout --signal=TERM --kill-after=480s "${remaining}s" python -u "$RUNNER_TEMP/nabz-private/TSETMC_COLLECTOR_FINAL_V4.py"
-            rc=$?
-            set -e
-            if [[ "$rc" == 124 ]]; then echo 'Scheduled handoff'; exit 0; fi
-            if [[ -f "$NABZ_DATA_DIR/.saveandstop" ]]; then echo 'Maintenance stop'; exit "$rc"; fi
-            if [[ "$(GITHUB_EVENT_NAME=schedule python github_support/state.py gate)" == 0 ]]; then echo 'Maintenance pause'; exit "$rc"; fi
-            if [[ "$rc" == 0 ]] && (( end - SECONDS <= 5 )); then echo 'Scheduled handoff'; exit 0; fi
-            echo "Collector exited early: rc=$rc attempt=$attempt"
-            if (( attempt == 2 || end - SECONDS <= 35 )); then
-              if [[ "$rc" == 0 ]]; then exit 1; else exit "$rc"; fi
-            fi
-            sleep 30
-          done
-      - name: Remove temporary private source
+          python - <<'PY'
+          import json, math, os, sqlite3, sys, time
+          from pathlib import Path
+          from datetime import datetime
+          from urllib.parse import urlsplit
+
+          root = Path.cwd()
+          temp = Path(os.environ['RUNNER_TEMP'])
+          source_dir = temp / 'nabz-private-v15'
+          restored = temp / 'nabz-v15-restore' / 'TSETMC_LOCAL_HISTORY.db'
+          shadow_dir = Path(os.environ['NABZ_DATA_DIR'])
+          shadow_dir.mkdir(mode=0o700, exist_ok=False)
+          if not restored.is_file():
+              raise RuntimeError('Restored snapshot is missing')
+          with sqlite3.connect(restored.as_uri()+'?mode=ro',uri=True) as src, sqlite3.connect(shadow_dir/'TSETMC_LOCAL_HISTORY.db') as dst:
+              src.backup(dst)
+          print('SHADOW_DB_COPY_OK', (shadow_dir/'TSETMC_LOCAL_HISTORY.db').stat().st_size)
+          sys.path.insert(0, str(source_dir))
+          os.chdir(source_dir)
+          import TSETMC_COLLECTOR_FINAL_V4 as module
+          assert module.MARKET_WIDE_ENABLED and not module.MARKET_WIDE_LIVE
+          assert not module.TELEGRAM_BOT_TOKEN and not module.V15_PRODUCTION_ACCEPTED
+          extra = os.environ.get('NABZ_SHADOW_EXTRA_PROXY','').strip()
+          if extra:
+              parsed = urlsplit(extra)
+              if parsed.scheme not in ('http','https','socks4','socks5','socks5h') or not parsed.hostname or not parsed.port:
+                  raise RuntimeError('Invalid optional Shadow proxy format')
+              if extra not in module.TSETMC_PROXIES:
+                  module.TSETMC_PROXIES.append(extra)
+          print('SHADOW_PROXY_COUNT',len(module.TSETMC_PROXIES),'extra_configured',bool(extra),flush=True)
+          cache_file = root/'runtime-shadow-history'/'public-history-v1.json'
+          columns = ("symbol", "date", "inscode", "heven", "price_min", "price_max",
+                     "price_yesterday", "price_first", "pclosing", "last_price", "trades",
+                     "volume", "value_rial", "finalized")
+
+          def restore_public_history(conn, today, latest):
+              if not cache_file.is_file():
+                  print("SHADOW_PUBLIC_HISTORY_CACHE_MISS")
+                  return
+              try:
+                  if cache_file.stat().st_size > 32*1024*1024:
+                      raise ValueError("size")
+                  data = json.loads(cache_file.read_text(encoding="utf-8"))
+                  if data.get("version") != 1 or data.get("columns") != list(columns):
+                      raise ValueError("schema")
+                  rows = data.get("rows", [])
+                  if not isinstance(rows,list) or len(rows)>150000:
+                      raise ValueError("rows")
+                  valid = []
+                  for r in rows:
+                      if not isinstance(r,list) or len(r)!=len(columns):
+                          continue
+                      symbol, day, code = r[:3]
+                      if (not isinstance(code,str) or not code.isdigit() or len(code)>24 or symbol!="MKT:"+code
+                              or type(day) is not int or not 20000101<=day<today or day>latest or r[-1]!=1):
+                          continue
+                      try:
+                          datetime.strptime(str(day), "%Y%m%d")
+                      except ValueError:
+                          continue
+                      if any(type(x) not in (int,float) or not math.isfinite(x) or x<0 for x in r[3:]):
+                          continue
+                      if r[8]<=0 or r[11]<=0:
+                          continue
+                      valid.append(tuple(r))
+                  with conn:
+                      before = conn.total_changes
+                      conn.executemany("INSERT OR IGNORE INTO daily("+",".join(columns)+") VALUES("+",".join("?" for _ in columns)+")", valid)
+                      inserted = conn.total_changes-before
+                      # Only reuse a baseline when cached rows include the latest
+                      # prior trading day and at least 20 actual traded sessions.
+                      conn.execute("""INSERT INTO meta(key,value)
+                          SELECT 'marketwide_history_symbol:'||inscode, CAST(? AS TEXT)
+                          FROM daily WHERE symbol='MKT:'||inscode AND date<? AND volume>0 AND pclosing>0
+                          GROUP BY inscode HAVING COUNT(DISTINCT date)>=20 AND MAX(date)=?
+                          ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                          WHERE CAST(meta.value AS INTEGER)<CAST(excluded.value AS INTEGER)""", (latest,today,latest))
+                  print("SHADOW_PUBLIC_HISTORY_CACHE_RESTORED", len(valid), "inserted", inserted)
+              except Exception as exc:
+                  print("SHADOW_PUBLIC_HISTORY_CACHE_REJECTED", type(exc).__name__)
+
+          def save_public_history(conn, today):
+              try:
+                  rows = [list(r) for r in conn.execute("SELECT "+",".join(columns)+
+                      " FROM daily WHERE symbol='MKT:'||inscode AND date<? AND volume>0 AND pclosing>0 AND finalized=1 ORDER BY date DESC LIMIT 150000", (today,))]
+                  if not rows:
+                      return
+                  cache_file.parent.mkdir(parents=True, exist_ok=True)
+                  temp = cache_file.with_suffix(".tmp")
+                  temp.write_text(json.dumps({"version":1,"columns":list(columns),"rows":rows}, separators=(",",":"), allow_nan=False), encoding="utf-8")
+                  temp.replace(cache_file)
+                  print("SHADOW_PUBLIC_HISTORY_CACHE_SAVED", len(rows))
+              except Exception as exc:
+                  print("SHADOW_PUBLIC_HISTORY_CACHE_SAVE_FAILED", type(exc).__name__)
+
+          now = module.tehran_now()
+          _, market_window = module.service_market_windows(now)
+          if not market_window or not 90000 <= module.hhmmss(now) < 123000:
+              raise SystemExit('Run during actual market trading session (09:00-12:30 Tehran).')
+          conn = module.connect_db()
+          results = []
+          try:
+              today = int(now.strftime('%Y%m%d'))
+              baseline_dates = conn.execute('SELECT COUNT(DISTINCT date) FROM daily WHERE date<? AND volume>0',(today,)).fetchone()[0]
+              if baseline_dates < 20:
+                  raise RuntimeError('Insufficient restored baseline dates')
+              print('RESTORED_DAILY_BASELINE_DATES',baseline_dates)
+              latest = conn.execute("SELECT MAX(date) FROM daily WHERE date<? AND volume>0 AND symbol NOT LIKE 'MKT:%'",(today,)).fetchone()[0]
+              if latest: restore_public_history(conn,today,int(latest))
+              # Compare counts to the restored baseline, which may legitimately contain old events/outbox rows.
+              before_outbox = conn.execute('SELECT COUNT(*) FROM market_alert_outbox').fetchone()[0]
+              before_live = conn.execute("SELECT COUNT(*) FROM market_engine_events WHERE mode='live'").fetchone()[0]
+              count, changed = module.bootstrap_marketwide_universe(conn)
+              print('ORDINARY_SHARE_UNIVERSE',count)
+              if count < 250: raise RuntimeError('Market universe is incomplete')
+              start = time.monotonic()
+              route_ready = module.prepare_marketwide_single_route(module.MARKET_WATCH_STATE['rows'])
+              print('V15_CLIENT_PREFLIGHT_RESULT',route_ready,'seconds',round(time.monotonic()-start,2),flush=True)
+              if not route_ready:
+                  print('CLIENT_PREFLIGHT_WARNING: continuing in Shadow mode',flush=True)
+              for i in range(11):
+                  if not 90000 <= module.hhmmss(module.tehran_now()) < 123000: break
+                  start = time.monotonic()
+                  module.run_fast_snapshot(conn)
+                  data = json.loads(module.meta_get(conn,'v15_last_health','{}'))
+                  results.append(data)
+                  print('V15_SHADOW_CYCLE',i+1,json.dumps(data,ensure_ascii=False),flush=True)
+                  if conn.execute('SELECT COUNT(*) FROM market_alert_outbox').fetchone()[0] != before_outbox:
+                      raise RuntimeError('Unexpected outbox change in Shadow')
+                  if conn.execute("SELECT COUNT(*) FROM market_engine_events WHERE mode='live'").fetchone()[0] != before_live:
+                      raise RuntimeError('Unexpected live event in Shadow')
+                  if i < 10: time.sleep(max(0,30-(time.monotonic()-start)))
+              print('V15_SHADOW_SUMMARY',json.dumps({'cycles':len(results),'requested':11,'over_30s':sum(r.get('total_elapsed',999)>30 for r in results),'fully_verified_watchlist_cycles':sum(r.get('legacy_archive_ready',0)==len(module.SYMBOLS) for r in results),'verified_quote_client_by_cycle':[r.get('verified_quote_client',0) for r in results],'universe_by_cycle':[r.get('universe',0) for r in results],'avg20_ready_by_cycle':[r.get('avg20_ready',0) for r in results]},ensure_ascii=False),flush=True)
+              save_public_history(conn,today)
+              if len(results)!=11 or any(r.get('total_elapsed',999)>30 or r.get('legacy_archive_ready',0)!=len(module.SYMBOLS) or r.get('mode')!='SHADOW' for r in results):
+                  raise RuntimeError('V15 shadow cadence/watchlist coverage not accepted')
+          finally:
+              module.SERVICE_STOP.set()
+              conn.close()
+              for name in ('MARKET_SINGLE_EXECUTOR','MARKET_HISTORY_EXECUTOR'):
+                  executor=getattr(module,name,None)
+                  if executor is not None: executor.shutdown(wait=True,cancel_futures=True)
+          PY
+      - name: Save public historical data cache only
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: runtime-shadow-history/public-history-v1.json
+          key: nabz-v15-public-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Remove decrypted private source
         if: always()
         shell: bash
-        run: rm -rf -- "$RUNNER_TEMP/nabz-private" "$RUNNER_TEMP/nabz-history"
-      - name: Encrypt database and latest report
-        id: seal
-        if: "!cancelled() && steps.restore.outcome == 'success'"
-        env:
-          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
-        run: python github_support/state.py seal
-      - name: Save encrypted state
-        id: save_state
-        if: "!cancelled() && steps.seal.outcome == 'success'"
-        uses: actions/upload-artifact@v4
-        with:
-          name: nabz-state-v4-${{ github.run_id }}-${{ github.run_attempt }}
-          path: handoff/*.gpg
-          if-no-files-found: error
-          retention-days: 7
-      - name: Save new Excel reports
-        if: "!cancelled() && steps.seal.outcome == 'success'"
-        uses: actions/upload-artifact@v4
-        with:
-          name: tsetmc-reports-${{ github.run_id }}-${{ github.run_attempt }}
-          path: new-reports/*.xlsx
-          if-no-files-found: ignore
-          retention-days: 30
-      - name: Confirm safe stop to admin
-        if: "!cancelled() && steps.restore.outcome == 'success'"
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          STATE_SAVED: ${{ steps.save_state.outcome }}
-        run: python github_support/state.py notify
-      - name: Notify admin of failed execution (best effort)
-        if: "!cancelled() && failure()"
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python github_support/health.py notify-failure
-        continue-on-error: true
+        run: rm -rf -- "$RUNNER_TEMP/nabz-private-v15" "$RUNNER_TEMP/nabz-v15-restore" "$RUNNER_TEMP/nabz-v15-shadow"
