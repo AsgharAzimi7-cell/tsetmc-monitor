@@ -4,7 +4,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [history, live, eod]
+        options: [history, live, eod, repair]
         default: history
       prior_session:
         description: 'Previous completed trading session YYYYMMDD (Gregorian)'
@@ -56,10 +56,10 @@ jobs:
           sys.path.insert(0,'github_support')
           from source_crypto import decode_key,decrypt
           data=decrypt(Path('collector_source_brs_shadow_rc2.enc').read_bytes(),decode_key(os.environ['NABZ_CODE_KEY']))
-          assert hashlib.sha256(data).hexdigest()=='032e3046f4bc46a51f5e9e6a6c8ed173a32bf29c6fdbc9bca9372decb753d704'
+          assert hashlib.sha256(data).hexdigest()=='3a220da932a5468f1e6af586599f482f12b9ada670e3ae4cf8a80e18bc031b5b'
           target=Path(os.environ['RUNNER_TEMP'])/'brs-private';target.mkdir(mode=0o700)
           with zipfile.ZipFile(io.BytesIO(data)) as z:
-              assert set(z.namelist())=={'eod_evidence.json', 'eod_update.py', 'history_fill.py', 'cache_load.py', 'test_brs.py', 'NABZ_SYMBOLS.csv', 'brs_shadow.py', 'history_seed.json', 'TSETMC_COLLECTOR_FINAL_V4.py'}
+              assert set(z.namelist())=={'eod_repair.py', 'eod_evidence.json', 'eod_update.py', 'history_fill.py', 'cache_load.py', 'test_brs.py', 'NABZ_SYMBOLS.csv', 'brs_shadow.py', 'history_seed.json', 'TSETMC_COLLECTOR_FINAL_V4.py'}
               z.extractall(target)
           PY2
       - name: Offline checks
@@ -80,14 +80,24 @@ jobs:
           BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
           BRS_EOD_SESSION: ${{ inputs.eod_session }}
         run: python "$RUNNER_TEMP/brs-private/eod_update.py"
+      - name: Repair seven daily histories
+        if: inputs.mode == 'repair'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
+          BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
+          BRS_EOD_SESSION: ${{ inputs.eod_session }}
+        run: python "$RUNNER_TEMP/brs-private/eod_repair.py"
       - uses: actions/upload-artifact@v4
-        if: always() && inputs.mode == 'eod'
+        if: always() && (inputs.mode == 'eod' || inputs.mode == 'repair')
         with:
           name: brs-eod-report
-          path: /tmp/brs-shadow-output/eod-summary.json
+          path: |
+            /tmp/brs-shadow-output/eod-summary.json
+            /tmp/brs-shadow-output/eod-raw.json
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
-        if: success() && inputs.mode == 'eod'
+        if: success() && (inputs.mode == 'eod' || inputs.mode == 'repair')
         with:
           name: brs-history-cache
           path: |
