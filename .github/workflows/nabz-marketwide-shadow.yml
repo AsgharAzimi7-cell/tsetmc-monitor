@@ -52,7 +52,7 @@ jobs:
           from pathlib import Path
           sys.path.insert(0,'github_support')
           from source_crypto import decode_key,decrypt
-          data=decrypt(Path('collector_source_brs_shadow_rc1.enc').read_bytes(),decode_key(os.environ['NABZ_CODE_KEY']))
+          data=decrypt(Path('collector_source_brs_shadow_rc2.enc').read_bytes(),decode_key(os.environ['NABZ_CODE_KEY']))
           assert hashlib.sha256(data).hexdigest()=='eefac402488ff6d7853312eb924ce8603c638ea316ce7dff9aba12c68d9bd5aa'
           target=Path(os.environ['RUNNER_TEMP'])/'brs-private';target.mkdir(mode=0o700)
           with zipfile.ZipFile(io.BytesIO(data)) as z:
