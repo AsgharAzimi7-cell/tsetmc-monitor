@@ -1,33 +1,23 @@
-name: NABZ Marketwide Shadow V15-RC3
-
+name: NABZ BRS Marketwide Shadow RC1
 on:
   workflow_dispatch:
-
 permissions:
   contents: read
-  actions: read
-
 concurrency:
   group: nabz-marketwide-shadow
   cancel-in-progress: false
-
 jobs:
   shadow:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 20
     env:
-      PYTHONUNBUFFERED: '1'
+      NABZ_DATA_DIR: ${{ runner.temp }}/brs-isolated-db
       NABZ_REQUIRE_EXISTING_DB: '0'
-      NABZ_MARKETWIDE_ENABLED: '1'
-      NABZ_MARKETWIDE_LIVE: '0'
-      NABZ_V15_PUBLISH: '0'
-      COLLECTOR_MODE: '0'
-      COLLECTOR_CONTINUOUS: '0'
       TELEGRAM_BOT_TOKEN: ''
       TELEGRAM_CHAT_ID: ''
       TELEGRAM_CHANNEL_ID: ''
-      TELEGRAM_ADMIN_INBOX_ID: ''
-      SNAPSHOT_SECONDS: '30'
+      BRS_OUTPUT: ${{ runner.temp }}/brs-shadow-output
+      BRS_RUN_BUDGET: '30'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,280 +25,34 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install dependencies
-        run: python -m pip install -r requirements.txt "requests[socks]"
-      - name: Decrypt and verify exact V15-RC3 package
+      - run: python -m pip install requests openpyxl cryptography
+      - name: Decrypt exact candidate
         env:
           NABZ_CODE_KEY: ${{ secrets.NABZ_CODE_KEY }}
-        shell: bash
         run: |
-          set -eu
-          umask 077
-          python - <<'PY'
-          import hashlib
-          import io
-          import os
-          import sys
-          import zipfile
+          python - <<'PY2'
+          import sys,os,hashlib,zipfile,io
           from pathlib import Path
-          # Reuse the existing AES-GCM implementation without changing the
-          # production helper's older ZIP member allowlist.
-          sys.path.insert(0, str(Path.cwd() / 'github_support'))
-          from source_crypto import decode_key, decrypt
-          target = Path(os.environ['RUNNER_TEMP']) / 'nabz-private-v15'
-          expected = {
-              'tsetmc.current-reference.yml', 'test_v15.py', 'TEST_RESULTS.txt',
-              'TSETMC_COLLECTOR_FINAL_V4.py', 'README_FA.txt', 'shadow_check_v15.py',
-              'github_support/state.py', 'github_support/health.py',
-              'TOPKISH_SHTABRIZ_HISTORY_20261201_225050.zip',
-              'FIVE_SYMBOLS_HISTORY_20261204_133618.zip',
-              'FAZAR_SHARANOL_MOJ_FASOOJ_KAZAR_HISTORY_20261205_214444.zip',
-          }
-          try:
-              key = decode_key(os.environ.pop('NABZ_CODE_KEY'))
-              payload = decrypt(Path('collector_source_v15_rc3_test.enc').read_bytes(), key)
-              if hashlib.sha256(payload).hexdigest() != '413826f777ec4f8d6a3eb3518fdcf38d6aa3c9bceddfa6171c7ae0288c2f59cd':
-                  raise ValueError('Unexpected package digest')
-              with zipfile.ZipFile(io.BytesIO(payload)) as z:
-                  entries = z.infolist()
-                  if len(entries) != len(expected) or set(z.namelist()) != expected:
-                      raise ValueError('Unexpected package members')
-                  if any(i.is_dir() or i.file_size > 20 * 1024 * 1024 for i in entries):
-                      raise ValueError('Invalid package size')
-                  target.mkdir(mode=0o700, exist_ok=False)
-                  for name in sorted(expected):
-                      dst = target / name
-                      dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                      with dst.open('xb') as f:
-                          f.write(z.read(name))
-                  for name in expected:
-                      if name.endswith('.py'):
-                          compile((target / name).read_bytes(), name, 'exec')
-              print('V15_RC3_PACKAGE_VERIFIED')
-          except Exception:
-              raise SystemExit('V15_RC3_PACKAGE_REJECTED: verify exact original ZIP, ENC name and existing code key.') from None
-          PY
-      - name: Run V15-RC3 offline regression tests
-        shell: bash
-        run: |
-          set -eu
-          cd "$RUNNER_TEMP/nabz-private-v15"
-          python test_v15.py
-      - name: Restore production snapshot into disposable runner
+          sys.path.insert(0,'github_support')
+          from source_crypto import decode_key,decrypt
+          data=decrypt(Path('collector_source_brs_shadow_rc1.enc').read_bytes(),decode_key(os.environ['NABZ_CODE_KEY']))
+          assert hashlib.sha256(data).hexdigest()=='4cf4424375c8ded77809e987f05ad78909436f0f5a6c6cc2c25aba401e9bca1e'
+          target=Path(os.environ['RUNNER_TEMP'])/'brs-private';target.mkdir(mode=0o700)
+          with zipfile.ZipFile(io.BytesIO(data)) as z:
+              assert set(z.namelist())=={'TSETMC_COLLECTOR_FINAL_V4.py','brs_shadow.py','test_brs.py','NABZ_SYMBOLS.csv'}
+              z.extractall(target)
+          PY2
+      - name: Offline checks
+        run: python "$RUNNER_TEMP/brs-private/test_brs.py"
+      - name: Run isolated BRS shadow
         env:
-          NABZ_DATA_DIR: ${{ runner.temp }}/nabz-v15-restore
-          GH_TOKEN: ${{ github.token }}
-          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
-          MIGRATE_V3: 'false'
-        shell: bash
-        run: python github_support/state.py restore
-      - name: Restore public historical data cache only
-        uses: actions/cache/restore@v4
-        with:
-          path: runtime-shadow-history/public-history-v1.json
-          key: nabz-v15-public-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            nabz-v15-public-history-v1-
-            nabz-shadow-public-history-v1-
-          fail-on-cache-miss: false
-      - name: Run eleven isolated marketwide live cycles
-        env:
-          NABZ_DATA_DIR: ${{ runner.temp }}/nabz-v15-shadow
-          NABZ_REQUIRE_EXISTING_DB: '1'
-          TSETMC_PROXY: ${{ secrets.TSETMC_PROXY }}
-          TSETMC_PROXIES: ${{ secrets.TSETMC_PROXIES }}
-          NABZ_SHADOW_EXTRA_PROXY: ${{ secrets.NABZ_SHADOW_EXTRA_PROXY }}
-          NABZ_MARKET_HOLIDAYS: ${{ vars.NABZ_MARKET_HOLIDAYS }}
-        shell: bash
-        run: |
-          set -eu
-          umask 077
-          python - <<'PY'
-          import json, math, os, sqlite3, sys, time
-          from pathlib import Path
-          from datetime import datetime
-          from urllib.parse import urlsplit
-
-          root = Path.cwd()
-          temp = Path(os.environ['RUNNER_TEMP'])
-          source_dir = temp / 'nabz-private-v15'
-          restored = temp / 'nabz-v15-restore' / 'TSETMC_LOCAL_HISTORY.db'
-          shadow_dir = Path(os.environ['NABZ_DATA_DIR'])
-          shadow_dir.mkdir(mode=0o700, exist_ok=False)
-          if not restored.is_file():
-              raise RuntimeError('Restored snapshot is missing')
-          with sqlite3.connect(restored.as_uri()+'?mode=ro',uri=True) as src, sqlite3.connect(shadow_dir/'TSETMC_LOCAL_HISTORY.db') as dst:
-              src.backup(dst)
-          print('SHADOW_DB_COPY_OK', (shadow_dir/'TSETMC_LOCAL_HISTORY.db').stat().st_size)
-          sys.path.insert(0, str(source_dir))
-          os.chdir(source_dir)
-          import TSETMC_COLLECTOR_FINAL_V4 as module
-          assert module.MARKET_WIDE_ENABLED and not module.MARKET_WIDE_LIVE
-          assert not module.TELEGRAM_BOT_TOKEN and not module.V15_PRODUCTION_ACCEPTED
-          extra = os.environ.get('NABZ_SHADOW_EXTRA_PROXY','').strip()
-          if extra:
-              parsed = urlsplit(extra)
-              if parsed.scheme not in ('http','https','socks4','socks5','socks5h') or not parsed.hostname or not parsed.port:
-                  raise RuntimeError('Invalid optional Shadow proxy format')
-              if extra not in module.TSETMC_PROXIES:
-                  module.TSETMC_PROXIES.append(extra)
-          print('SHADOW_PROXY_COUNT',len(module.TSETMC_PROXIES),'extra_configured',bool(extra),flush=True)
-          cache_file = root/'runtime-shadow-history'/'public-history-v1.json'
-          columns = ("symbol", "date", "inscode", "heven", "price_min", "price_max",
-                     "price_yesterday", "price_first", "pclosing", "last_price", "trades",
-                     "volume", "value_rial", "finalized")
-
-          def restore_public_history(conn, today, latest):
-              if not cache_file.is_file():
-                  print("SHADOW_PUBLIC_HISTORY_CACHE_MISS")
-                  return
-              try:
-                  if cache_file.stat().st_size > 32*1024*1024:
-                      raise ValueError("size")
-                  data = json.loads(cache_file.read_text(encoding="utf-8"))
-                  if data.get("version") != 1 or data.get("columns") != list(columns):
-                      raise ValueError("schema")
-                  rows = data.get("rows", [])
-                  if not isinstance(rows,list) or len(rows)>150000:
-                      raise ValueError("rows")
-                  valid = []
-                  for r in rows:
-                      if not isinstance(r,list) or len(r)!=len(columns):
-                          continue
-                      symbol, day, code = r[:3]
-                      if (not isinstance(code,str) or not code.isdigit() or len(code)>24 or symbol!="MKT:"+code
-                              or type(day) is not int or not 20000101<=day<today or day>latest or r[-1]!=1):
-                          continue
-                      try:
-                          datetime.strptime(str(day), "%Y%m%d")
-                      except ValueError:
-                          continue
-                      if any(type(x) not in (int,float) or not math.isfinite(x) or x<0 for x in r[3:]):
-                          continue
-                      if r[8]<=0 or r[11]<=0:
-                          continue
-                      valid.append(tuple(r))
-                  with conn:
-                      before = conn.total_changes
-                      conn.executemany("INSERT OR IGNORE INTO daily("+",".join(columns)+") VALUES("+",".join("?" for _ in columns)+")", valid)
-                      inserted = conn.total_changes-before
-                      # Only reuse a baseline when cached rows include the latest
-                      # prior trading day and at least 20 actual traded sessions.
-                      conn.execute("""INSERT INTO meta(key,value)
-                          SELECT 'marketwide_history_v15:'||inscode, CAST(? AS TEXT)
-                          FROM daily WHERE symbol='MKT:'||inscode AND date<? AND volume>0 AND pclosing>0
-                          GROUP BY inscode HAVING COUNT(DISTINCT date)>=20 AND MAX(date)=?
-                          ON CONFLICT(key) DO UPDATE SET value=excluded.value
-                          WHERE CAST(meta.value AS INTEGER)<CAST(excluded.value AS INTEGER)""", (latest,today,latest))
-                  print("SHADOW_PUBLIC_HISTORY_CACHE_RESTORED", len(valid), "inserted", inserted)
-              except Exception as exc:
-                  print("SHADOW_PUBLIC_HISTORY_CACHE_REJECTED", type(exc).__name__)
-
-          def save_public_history(conn, today):
-              try:
-                  rows = [list(r) for r in conn.execute("SELECT "+",".join(columns)+
-                      " FROM daily WHERE symbol='MKT:'||inscode AND date<? AND volume>0 AND pclosing>0 AND finalized=1 ORDER BY date DESC LIMIT 150000", (today,))]
-                  if not rows:
-                      return
-                  cache_file.parent.mkdir(parents=True, exist_ok=True)
-                  temp = cache_file.with_suffix(".tmp")
-                  temp.write_text(json.dumps({"version":1,"columns":list(columns),"rows":rows}, separators=(",",":"), allow_nan=False), encoding="utf-8")
-                  temp.replace(cache_file)
-                  print("SHADOW_PUBLIC_HISTORY_CACHE_SAVED", len(rows))
-              except Exception as exc:
-                  print("SHADOW_PUBLIC_HISTORY_CACHE_SAVE_FAILED", type(exc).__name__)
-
-          now = module.tehran_now()
-          _, market_window = module.service_market_windows(now)
-          if not market_window or not 90000 <= module.hhmmss(now) < 123000:
-              raise SystemExit('Run during actual market trading session (09:00-12:30 Tehran).')
-          conn = module.connect_db()
-          results = []
-          try:
-              today = int(now.strftime('%Y%m%d'))
-              baseline_dates = conn.execute('SELECT COUNT(DISTINCT date) FROM daily WHERE date<? AND volume>0',(today,)).fetchone()[0]
-              if baseline_dates < 20:
-                  raise RuntimeError('Insufficient restored baseline dates')
-              print('RESTORED_DAILY_BASELINE_DATES',baseline_dates)
-              latest = conn.execute("SELECT MAX(date) FROM daily WHERE date<? AND volume>0 AND symbol NOT LIKE 'MKT:%'",(today,)).fetchone()[0]
-              if latest: restore_public_history(conn,today,int(latest))
-              # Compare counts to the restored baseline, which may legitimately contain old events/outbox rows.
-              before_outbox = conn.execute('SELECT COUNT(*) FROM market_alert_outbox').fetchone()[0]
-              before_live = conn.execute("SELECT COUNT(*) FROM market_engine_events WHERE mode='live'").fetchone()[0]
-              count, changed = module.bootstrap_marketwide_universe(conn)
-              print('ORDINARY_SHARE_UNIVERSE',count)
-              if count < 250: raise RuntimeError('Market universe is incomplete')
-              start = time.monotonic()
-              route_ready = module.prepare_marketwide_single_route(module.MARKET_WATCH_STATE['rows'])
-              print('V15_CLIENT_PREFLIGHT_RESULT',route_ready,'seconds',round(time.monotonic()-start,2),flush=True)
-              if not route_ready:
-                  print('CLIENT_PREFLIGHT_WARNING: continuing in Shadow mode',flush=True)
-              previous_start = None
-              for i in range(11):
-                  if not 90000 <= module.hhmmss(module.tehran_now()) < 123000: break
-                  start = time.monotonic()
-                  gap = None if previous_start is None else round(start-previous_start,3)
-                  previous_start = start
-                  module.run_fast_snapshot(conn)
-                  data = json.loads(module.meta_get(conn,'v15_last_health','{}'))
-                  data["start_gap_seconds"] = gap
-                  results.append(data)
-                  print('V15_SHADOW_CYCLE',i+1,json.dumps(data,ensure_ascii=False),flush=True)
-                  if conn.execute('SELECT COUNT(*) FROM market_alert_outbox').fetchone()[0] != before_outbox:
-                      raise RuntimeError('Unexpected outbox change in Shadow')
-                  if conn.execute("SELECT COUNT(*) FROM market_engine_events WHERE mode='live'").fetchone()[0] != before_live:
-                      raise RuntimeError('Unexpected live event in Shadow')
-                  if i < 10: time.sleep(max(0,30-(time.monotonic()-start)))
-              print('V15_SHADOW_SUMMARY',json.dumps({'cycles':len(results),'requested':11,'over_30s':sum(r.get('total_elapsed',999)>30 for r in results),'fully_verified_watchlist_cycles':sum(r.get('legacy_archive_ready',0)==len(module.SYMBOLS) for r in results),'verified_quote_client_by_cycle':[r.get('verified_quote_client',0) for r in results],'universe_by_cycle':[r.get('universe',0) for r in results],'avg20_ready_by_cycle':[r.get('avg20_ready',0) for r in results]},ensure_ascii=False),flush=True)
-              save_public_history(conn,today)
-              print('V15_RC3_STREAM_SUMMARY',json.dumps({
-                  'official_quote_ready':[r.get('official_quote_ready',0) for r in results],
-                  'independent_client_ready':[r.get('independent_client_ready',0) for r in results],
-                  'independent_pair_ready':[r.get('independent_pair_ready',0) for r in results],
-                  'legacy_quote_ready':[r.get('legacy_quote_ready',0) for r in results],
-                  'legacy_client_ready':[r.get('legacy_client_ready',0) for r in results],
-                  'legacy_book_ready':[r.get('legacy_book_ready',0) for r in results],
-                  'quote_reasons':[r.get('stream_quote_reasons',{}) for r in results]},ensure_ascii=False),flush=True)
-              # Compare last raw observations with independent official reference for three symbols.
-              # Do not treat different receipt times as identical exchange snapshots.
-              for code,row in module.MARKET_WATCH_STATE['rows'].items():
-                  if module.fa_normalize(str(row.get('lVal18AFC',''))) not in ('لابسا','فاراک','وسدید'):
-                      continue
-                  fields=('dEven','hEven','qTotTran5J','qTotCap','zTotTran','pDrCotVal','pClosing','priceFirst','priceMin','priceMax','priceYesterday')
-                  print('V15_RC3_RAW_REFERENCE',json.dumps({'symbol':row.get('lVal18AFC'),'bulk':{k:row.get(k) for k in fields}},ensure_ascii=False),flush=True)
-                  if time.monotonic()<module.MARKET_V8_BACKGROUND_PAUSE:
-                      break
-                  try:
-                      response=module.tsetmc_session().get(module.BASE_URL+f'/ClosingPrice/GetClosingPriceInfo/{code}',timeout=(3,3))
-                      if response.status_code in (403,429) or module.blocked_response(response.text):
-                          module._v8_pause_background(); print('V15_RC3_REFERENCE_RESTRICTED',response.status_code); break
-                      if response.status_code!=200:
-                          print('V15_RC3_REFERENCE_UNAVAILABLE',response.status_code); continue
-                      raw=response.json().get('closingPriceInfo')
-                      if not isinstance(raw,dict):
-                          print('V15_RC3_REFERENCE_UNAVAILABLE','schema'); continue
-                      ref=module._marketwatch_normalize_row(raw)
-                      print('V15_RC3_REFERENCE_COMPARE',json.dumps({'symbol':row.get('lVal18AFC'),'bulk':{k:row.get(k) for k in fields},'single':{k:ref.get(k) for k in fields},'note':'independent later observation'},ensure_ascii=False),flush=True)
-                  except Exception as exc:
-                      print('V15_RC3_REFERENCE_UNAVAILABLE',type(exc).__name__)
-              if not results or any(r.get('independent_client_ready',0)<.90*max(1,r.get('universe',0)) for r in results):
-                  raise RuntimeError('V15 RC3 marketwide client coverage below 90%; review stream summary and transport errors')
-              if len(results)!=11 or any(r.get('total_elapsed',999)>30 or (r.get('start_gap_seconds') or 0)>31 or r.get('legacy_archive_ready',0)!=len(module.SYMBOLS) or r.get('mode')!='SHADOW' for r in results):
-                  raise RuntimeError('V15 shadow cadence/watchlist coverage not accepted')
-          finally:
-              module.SERVICE_STOP.set()
-              conn.close()
-              for name in ('MARKET_SINGLE_EXECUTOR','MARKET_HISTORY_EXECUTOR','MARKET_QUOTE_PROBE_EXECUTOR'):
-                  executor=getattr(module,name,None)
-                  if executor is not None: executor.shutdown(wait=True,cancel_futures=True)
-          PY
-      - name: Save public historical data cache only
-        if: always() && hashFiles('runtime-shadow-history/public-history-v1.json') != ''
-        uses: actions/cache/save@v4
-        with:
-          path: runtime-shadow-history/public-history-v1.json
-          key: nabz-v15-public-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Remove decrypted private source
+          BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
+        run: python "$RUNNER_TEMP/brs-private/brs_shadow.py"
+      - uses: actions/upload-artifact@v4
         if: always()
-        shell: bash
-        run: rm -rf -- "$RUNNER_TEMP/nabz-private-v15" "$RUNNER_TEMP/nabz-v15-restore" "$RUNNER_TEMP/nabz-v15-shadow"
+        with:
+          name: brs-marketwide-shadow-result
+          path: ${{ runner.temp }}/brs-shadow-output
+      - name: Cleanup source
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/brs-private"
