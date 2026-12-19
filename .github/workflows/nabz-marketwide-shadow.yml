@@ -36,7 +36,7 @@ jobs:
           sys.path.insert(0,'github_support')
           from source_crypto import decode_key,decrypt
           data=decrypt(Path('collector_source_brs_shadow_rc1.enc').read_bytes(),decode_key(os.environ['NABZ_CODE_KEY']))
-          assert hashlib.sha256(data).hexdigest()=='4cf4424375c8ded77809e987f05ad78909436f0f5a6c6cc2c25aba401e9bca1e'
+          assert hashlib.sha256(data).hexdigest()=='050086f197a78390f224dd07f7c54982f6613d6b47e884adb0efdb4673a2185b'
           target=Path(os.environ['RUNNER_TEMP'])/'brs-private';target.mkdir(mode=0o700)
           with zipfile.ZipFile(io.BytesIO(data)) as z:
               assert set(z.namelist())=={'TSETMC_COLLECTOR_FINAL_V4.py','brs_shadow.py','test_brs.py','NABZ_SYMBOLS.csv'}
