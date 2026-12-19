@@ -11,12 +11,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      NABZ_DATA_DIR: ${{ runner.temp }}/brs-isolated-db
+      NABZ_DATA_DIR: /tmp/brs-isolated-db
       NABZ_REQUIRE_EXISTING_DB: '0'
       TELEGRAM_BOT_TOKEN: ''
       TELEGRAM_CHAT_ID: ''
       TELEGRAM_CHANNEL_ID: ''
-      BRS_OUTPUT: ${{ runner.temp }}/brs-shadow-output
+      BRS_OUTPUT: /tmp/brs-shadow-output
       BRS_RUN_BUDGET: '30'
     steps:
       - uses: actions/checkout@v4
