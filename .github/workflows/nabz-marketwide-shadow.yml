@@ -52,7 +52,8 @@ jobs:
         if: always()
         with:
           name: brs-marketwide-shadow-result
-          path: ${{ runner.temp }}/brs-shadow-output
+          path: /tmp/brs-shadow-output
+          if-no-files-found: error
       - name: Cleanup source
         if: always()
         run: rm -rf "$RUNNER_TEMP/brs-private"
