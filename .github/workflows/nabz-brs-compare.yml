@@ -1,0 +1,29 @@
+name: NABZ BRSAPI Compare
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: nabz-brs-shadow
+  cancel-in-progress: false
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'requests[socks]'
+      - name: Compare independent sources
+        env:
+          BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
+          TSETMC_PROXY: ${{ secrets.TSETMC_PROXY }}
+          TSETMC_PROXIES: ${{ secrets.TSETMC_PROXIES }}
+        run: python nabz-brs-compare.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: brs-compare-result
+          path: brs-compare-result/
