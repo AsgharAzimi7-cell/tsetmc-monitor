@@ -4,12 +4,15 @@ on:
     inputs:
       mode:
         type: choice
-        options: [history, live]
+        options: [history, live, eod]
         default: history
       prior_session:
         description: 'Previous completed trading session YYYYMMDD (Gregorian)'
         default: '20261216'
         required: true
+      eod_session:
+        description: 'Completed session YYYYMMDD'
+        default: '20261219'
       history_budget:
         description: 'Maximum history requests (0-600)'
         default: '600'
@@ -53,10 +56,10 @@ jobs:
           sys.path.insert(0,'github_support')
           from source_crypto import decode_key,decrypt
           data=decrypt(Path('collector_source_brs_shadow_rc2.enc').read_bytes(),decode_key(os.environ['NABZ_CODE_KEY']))
-          assert hashlib.sha256(data).hexdigest()=='6f2a6daf6b320c66264a8cb5283757a54615aa55a483123a0433afb09283d640'
+          assert hashlib.sha256(data).hexdigest()=='7c219cef0c83c2305eab8c23a41ee4c636499d956b5e74aebbf51696b88f7336'
           target=Path(os.environ['RUNNER_TEMP'])/'brs-private';target.mkdir(mode=0o700)
           with zipfile.ZipFile(io.BytesIO(data)) as z:
-              assert set(z.namelist())=={'history_fill.py', 'cache_load.py', 'test_brs.py', 'NABZ_SYMBOLS.csv', 'brs_shadow.py', 'history_seed.json', 'TSETMC_COLLECTOR_FINAL_V4.py'}
+              assert set(z.namelist())=={'eod_update.py', 'history_fill.py', 'cache_load.py', 'test_brs.py', 'NABZ_SYMBOLS.csv', 'brs_shadow.py', 'history_seed.json', 'TSETMC_COLLECTOR_FINAL_V4.py'}
               z.extractall(target)
           PY2
       - name: Offline checks
@@ -69,6 +72,28 @@ jobs:
           BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
           BRS_RUN_BUDGET: ${{ inputs.history_budget }}
         run: python "$RUNNER_TEMP/brs-private/history_fill.py"
+      - name: Verify and append completed session
+        if: inputs.mode == 'eod'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
+          BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
+          BRS_EOD_SESSION: ${{ inputs.eod_session }}
+        run: python "$RUNNER_TEMP/brs-private/eod_update.py"
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.mode == 'eod'
+        with:
+          name: brs-eod-report
+          path: /tmp/brs-shadow-output/eod-summary.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: success() && inputs.mode == 'eod'
+        with:
+          name: brs-history-cache
+          path: |
+            /tmp/brs-shadow-output/history-cache.gpg
+            /tmp/brs-shadow-output/history-summary.json
+          if-no-files-found: error
       - name: Restore history cache
         if: inputs.mode == 'live'
         env:
