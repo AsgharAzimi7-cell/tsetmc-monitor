@@ -1,15 +1,29 @@
 name: NABZ BRS Marketwide Shadow RC1
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [history, live]
+        default: history
+      prior_session:
+        description: 'Previous completed trading session YYYYMMDD (Gregorian)'
+        default: '20261216'
+        required: true
+      history_budget:
+        description: 'Maximum history requests (0-600)'
+        default: '600'
+        required: true
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: nabz-marketwide-shadow
   cancel-in-progress: false
 jobs:
   shadow:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 90
     env:
       NABZ_DATA_DIR: /tmp/brs-isolated-db
       NABZ_REQUIRE_EXISTING_DB: '0'
@@ -18,6 +32,9 @@ jobs:
       TELEGRAM_CHANNEL_ID: ''
       BRS_OUTPUT: /tmp/brs-shadow-output
       BRS_RUN_BUDGET: '30'
+      BRS_PRIOR_SESSION: ${{ inputs.prior_session }}
+      BRS_CACHE_JSON: /tmp/brs-history-cache.json
+      PYTHONPATH: ${{ github.workspace }}/github_support
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,24 +53,47 @@ jobs:
           sys.path.insert(0,'github_support')
           from source_crypto import decode_key,decrypt
           data=decrypt(Path('collector_source_brs_shadow_rc1.enc').read_bytes(),decode_key(os.environ['NABZ_CODE_KEY']))
-          assert hashlib.sha256(data).hexdigest()=='050086f197a78390f224dd07f7c54982f6613d6b47e884adb0efdb4673a2185b'
+          assert hashlib.sha256(data).hexdigest()=='eefac402488ff6d7853312eb924ce8603c638ea316ce7dff9aba12c68d9bd5aa'
           target=Path(os.environ['RUNNER_TEMP'])/'brs-private';target.mkdir(mode=0o700)
           with zipfile.ZipFile(io.BytesIO(data)) as z:
-              assert set(z.namelist())=={'TSETMC_COLLECTOR_FINAL_V4.py','brs_shadow.py','test_brs.py','NABZ_SYMBOLS.csv'}
+              assert set(z.namelist())=={'history_fill.py', 'cache_load.py', 'test_brs.py', 'NABZ_SYMBOLS.csv', 'brs_shadow.py', 'history_seed.json', 'TSETMC_COLLECTOR_FINAL_V4.py'}
               z.extractall(target)
           PY2
       - name: Offline checks
         run: python "$RUNNER_TEMP/brs-private/test_brs.py"
+      - name: Fill missing history
+        if: inputs.mode == 'history'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
+          BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
+          BRS_RUN_BUDGET: ${{ inputs.history_budget }}
+        run: python "$RUNNER_TEMP/brs-private/history_fill.py"
+      - name: Restore history cache
+        if: inputs.mode == 'live'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
+        run: python "$RUNNER_TEMP/brs-private/cache_load.py"
       - name: Run isolated BRS shadow
+        if: inputs.mode == 'live' 
         env:
           BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
         run: python "$RUNNER_TEMP/brs-private/brs_shadow.py"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && inputs.mode == 'live'
         with:
           name: brs-marketwide-shadow-result
           path: /tmp/brs-shadow-output
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.mode == 'history'
+        with:
+          name: brs-history-cache
+          path: |
+            /tmp/brs-shadow-output/history-cache.gpg
+            /tmp/brs-shadow-output/history-summary.json
+          if-no-files-found: error
       - name: Cleanup source
         if: always()
-        run: rm -rf "$RUNNER_TEMP/brs-private"
+        run: rm -rf "$RUNNER_TEMP/brs-private" /tmp/brs-history-cache.json
