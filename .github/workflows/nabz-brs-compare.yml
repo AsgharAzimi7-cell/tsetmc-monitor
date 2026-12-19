@@ -1,6 +1,15 @@
 name: NABZ BRSAPI Compare
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [fast, normal]
+        default: fast
+      route:
+        type: choice
+        options: ["1", "2", "3"]
+        default: "1"
 permissions:
   contents: read
 concurrency:
@@ -18,6 +27,8 @@ jobs:
       - run: python -m pip install 'requests[socks]'
       - name: Compare independent sources
         env:
+          COMPARE_MODE: ${{ inputs.mode }}
+          COMPARE_ROUTE: ${{ inputs.route }}
           BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
           TSETMC_PROXY: ${{ secrets.TSETMC_PROXY }}
           TSETMC_PROXIES: ${{ secrets.TSETMC_PROXIES }}
