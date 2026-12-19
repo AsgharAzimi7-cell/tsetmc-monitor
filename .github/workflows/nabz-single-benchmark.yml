@@ -1,0 +1,72 @@
+name: NABZ Independent Single Symbol Benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      route:
+        description: 'Proxy number (same order as Shadow)'
+        type: choice
+        options: ['1', '2', '3', '4']
+        default: '2'
+      rps:
+        description: 'Global requests per second'
+        type: choice
+        options: ['5', '10', '20', '40']
+        default: '10'
+permissions:
+  contents: read
+concurrency:
+  group: nabz-marketwide-shadow
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'requests[socks]'
+      - name: Run unchanged benchmark on selected route
+        env:
+          TSETMC_PROXY: ${{ secrets.TSETMC_PROXY }}
+          TSETMC_PROXIES: ${{ secrets.TSETMC_PROXIES }}
+          NABZ_SHADOW_EXTRA_PROXY: ${{ secrets.NABZ_SHADOW_EXTRA_PROXY }}
+          BENCH_ROUTE: ${{ inputs.route }}
+          BENCH_RPS: ${{ inputs.rps }}
+        run: |
+          python - <<'PY'
+          import os, subprocess, sys
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          env = os.environ.copy()
+          routes = [x.strip() for x in env.pop('TSETMC_PROXIES','').replace(',',';').split(';') if x.strip()]
+          primary = env.pop('TSETMC_PROXY','').strip()
+          extra = env.pop('NABZ_SHADOW_EXTRA_PROXY','').strip()
+          if primary and primary not in routes: routes.insert(0,primary)
+          if extra and extra not in routes: routes.append(extra)
+          i = int(env.pop('BENCH_ROUTE'))
+          rate = env.pop('BENCH_RPS')
+          if not 1 <= i <= len(routes): raise SystemExit('Selected proxy not configured')
+          proxy = routes[i-1]
+          try:
+              p = urlsplit(proxy)
+              valid = p.scheme in ('http','https','socks4','socks5','socks5h') and bool(p.hostname) and bool(p.port)
+          except ValueError: valid = False
+          if not valid: raise SystemExit('Invalid proxy format')
+          for k in list(env):
+              if k.lower() in ('http_proxy','https_proxy','all_proxy','no_proxy'): env.pop(k)
+          env.update(HTTP_PROXY=proxy, HTTPS_PROXY=proxy, NO_PROXY='')
+          if not Path('NABZ_SYMBOLS.csv').is_file(): raise SystemExit('Missing saved universe')
+          print(f'PROXY#{i} / {len(routes)} | RPS={rate}',flush=True)
+          subprocess.run([sys.executable,'NABZ_SINGLE_SYMBOL_BENCHMARK_V2.py','--universe','NABZ_SYMBOLS.csv','--rps',rate,'--cases','25:4,100:4,100:8,100:12,250:12','--pause','10'],env=env,check=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-proxy-${{ inputs.route }}-rps-${{ inputs.rps }}
+          path: NABZ_BENCH_*.zip
+          if-no-files-found: warn
+          retention-days: 7
