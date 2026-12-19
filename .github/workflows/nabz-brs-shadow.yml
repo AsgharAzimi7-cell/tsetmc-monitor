@@ -1,0 +1,27 @@
+name: NABZ BRSAPI Shadow
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: nabz-brs-shadow
+  cancel-in-progress: false
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install requests
+      - name: Direct market diagnostic
+        env:
+          BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
+        run: python nabz-brs-shadow.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: brs-shadow-result
+          path: brs-result/
