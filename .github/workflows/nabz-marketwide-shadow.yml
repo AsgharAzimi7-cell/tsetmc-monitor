@@ -4,7 +4,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [history, live, eod, repair]
+        options: [history, live, eod, repair, diagnose]
         default: history
       prior_session:
         description: 'Previous completed trading session YYYYMMDD (Gregorian)'
@@ -56,14 +56,25 @@ jobs:
           sys.path.insert(0,'github_support')
           from source_crypto import decode_key,decrypt
           data=decrypt(Path('collector_source_brs_shadow_rc2.enc').read_bytes(),decode_key(os.environ['NABZ_CODE_KEY']))
-          assert hashlib.sha256(data).hexdigest()=='3a220da932a5468f1e6af586599f482f12b9ada670e3ae4cf8a80e18bc031b5b'
+          assert hashlib.sha256(data).hexdigest()=='3055e38c1c969131e18f29dbb73bcd854dd73f4cac1936fc9c897be594a93d11'
           target=Path(os.environ['RUNNER_TEMP'])/'brs-private';target.mkdir(mode=0o700)
           with zipfile.ZipFile(io.BytesIO(data)) as z:
-              assert set(z.namelist())=={'eod_repair.py', 'eod_evidence.json', 'eod_update.py', 'history_fill.py', 'cache_load.py', 'test_brs.py', 'NABZ_SYMBOLS.csv', 'brs_shadow.py', 'history_seed.json', 'TSETMC_COLLECTOR_FINAL_V4.py'}
+              assert set(z.namelist())=={'history_diagnostic.py', 'eod_repair.py', 'eod_evidence.json', 'eod_update.py', 'history_fill.py', 'cache_load.py', 'test_brs.py', 'NABZ_SYMBOLS.csv', 'brs_shadow.py', 'history_seed.json', 'TSETMC_COLLECTOR_FINAL_V4.py'}
               z.extractall(target)
           PY2
       - name: Offline checks
         run: python "$RUNNER_TEMP/brs-private/test_brs.py"
+      - name: Diagnose history date (one request, read only)
+        if: inputs.mode == 'diagnose'
+        env:
+          BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
+        run: python "$RUNNER_TEMP/brs-private/history_diagnostic.py"
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.mode == 'diagnose'
+        with:
+          name: brs-history-diagnostic
+          path: /tmp/brs-shadow-output/history-diagnostic.json
+          if-no-files-found: error
       - name: Fill missing history
         if: inputs.mode == 'history'
         env:
