@@ -6,8 +6,8 @@ on:
     inputs:
       mode:
         type: choice
-        options: [history, live, eod, repair, diagnose, compare, tse_history, tse_sync]
-        default: history
+        options: [live, eod, compare, tse_history, tse_sync]
+        default: tse_sync
       prior_session:
         description: 'Previous completed trading session YYYYMMDD (Gregorian)'
         default: '20261216'
@@ -17,7 +17,7 @@ on:
         default: '20261219'
       history_budget:
         description: 'Maximum history requests (0-600)'
-        default: '600'
+        default: '0'
         required: true
 permissions:
   contents: read
@@ -28,7 +28,7 @@ concurrency:
 jobs:
   shadow:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 240
     env:
       NABZ_DATA_DIR: /tmp/brs-isolated-db
       NABZ_REQUIRE_EXISTING_DB: '0'
@@ -36,7 +36,8 @@ jobs:
       TELEGRAM_CHAT_ID: ''
       TELEGRAM_CHANNEL_ID: ''
       BRS_OUTPUT: /tmp/brs-shadow-output
-      BRS_RUN_BUDGET: '30'
+      BRS_RUN_BUDGET: '430'
+      BRS_LIVE_CYCLES: '420'
       BRS_PRIOR_SESSION: ${{ inputs.prior_session }}
       BRS_CACHE_JSON: /tmp/brs-history-cache.json
       PYTHONPATH: ${{ github.workspace }}/github_support
@@ -58,7 +59,7 @@ jobs:
           sys.path.insert(0,'github_support')
           from source_crypto import decode_key,decrypt
           data=decrypt(Path('collector_source_brs_shadow_rc2.enc').read_bytes(),decode_key(os.environ['NABZ_CODE_KEY']))
-          assert hashlib.sha256(data).hexdigest()=='764f5974158a2a60f6bc50bd3400e5d7b911b79af427e9d3b6eb9a442feccf1b'
+          assert hashlib.sha256(data).hexdigest()=='82d598fc1e091edf9360b138d0bb5180789dc9cdb6624f689a5192a9293156d2'
           target=Path(os.environ['RUNNER_TEMP'])/'brs-private';target.mkdir(mode=0o700)
           with zipfile.ZipFile(io.BytesIO(data)) as z:
               assert set(z.namelist())=={'tse_history_sync.py', 'tsetmc_history_probe.py', 'eod_compare.py', 'history_diagnostic.py', 'eod_repair.py', 'eod_evidence.json', 'eod_snapshot.json', 'eod_update.py', 'history_fill.py', 'cache_load.py', 'test_brs.py', 'NABZ_SYMBOLS.csv', 'brs_shadow.py', 'history_seed.json', 'TSETMC_COLLECTOR_FINAL_V4.py'}
@@ -103,7 +104,7 @@ jobs:
           path: /tmp/brs-shadow-output/*.json
           if-no-files-found: error
       - name: Diagnose history date (one request, read only)
-        if: inputs.mode == 'diagnose'
+        if: false # legacy BRS history diagnostic disabled
         env:
           BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
         run: python "$RUNNER_TEMP/brs-private/history_diagnostic.py"
@@ -128,7 +129,7 @@ jobs:
           path: /tmp/brs-shadow-output/compare-*.json
           if-no-files-found: error
       - name: Fill missing history
-        if: inputs.mode == 'history'
+        if: false # legacy BRS history disabled
         env:
           GH_TOKEN: ${{ github.token }}
           NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
@@ -144,7 +145,7 @@ jobs:
           BRS_EOD_SESSION: ${{ inputs.eod_session }}
         run: python "$RUNNER_TEMP/brs-private/eod_update.py"
       - name: Repair seven daily histories
-        if: inputs.mode == 'repair'
+        if: false # legacy BRS repair disabled
         env:
           GH_TOKEN: ${{ github.token }}
           NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
