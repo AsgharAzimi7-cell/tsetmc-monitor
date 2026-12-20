@@ -56,7 +56,7 @@ jobs:
           sys.path.insert(0,'github_support')
           from source_crypto import decode_key,decrypt
           data=decrypt(Path('collector_source_brs_shadow_rc2.enc').read_bytes(),decode_key(os.environ['NABZ_CODE_KEY']))
-          assert hashlib.sha256(data).hexdigest()=='c248a277a35fb505e0cfa0b20bb59f723cdb83eade4d292ecd6b3a7dc7fa8c3b'
+          assert hashlib.sha256(data).hexdigest()=='0d71ff767b27e1c30c868032be2e42f84dc9cc93ccd0e46e04e78cdcb0306ff5'
           target=Path(os.environ['RUNNER_TEMP'])/'brs-private';target.mkdir(mode=0o700)
           with zipfile.ZipFile(io.BytesIO(data)) as z:
               assert set(z.namelist())=={'tsetmc_history_probe.py', 'eod_compare.py', 'history_diagnostic.py', 'eod_repair.py', 'eod_evidence.json', 'eod_snapshot.json', 'eod_update.py', 'history_fill.py', 'cache_load.py', 'test_brs.py', 'NABZ_SYMBOLS.csv', 'brs_shadow.py', 'history_seed.json', 'TSETMC_COLLECTOR_FINAL_V4.py'}
@@ -75,7 +75,7 @@ jobs:
         if: always() && inputs.mode == 'tse_history'
         with:
           name: tsetmc-history-probe
-          path: /tmp/brs-shadow-output/tsetmc-history-probe.json
+          path: /tmp/brs-shadow-output/*.json
           if-no-files-found: error
       - name: Diagnose history date (one request, read only)
         if: inputs.mode == 'diagnose'
