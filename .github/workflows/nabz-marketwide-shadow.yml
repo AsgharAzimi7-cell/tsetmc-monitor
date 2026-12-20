@@ -4,7 +4,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [history, live, eod, repair, diagnose]
+        options: [history, live, eod, repair, diagnose, compare]
         default: history
       prior_session:
         description: 'Previous completed trading session YYYYMMDD (Gregorian)'
@@ -56,10 +56,10 @@ jobs:
           sys.path.insert(0,'github_support')
           from source_crypto import decode_key,decrypt
           data=decrypt(Path('collector_source_brs_shadow_rc2.enc').read_bytes(),decode_key(os.environ['NABZ_CODE_KEY']))
-          assert hashlib.sha256(data).hexdigest()=='64f66e056f7174b88f60569b5fb65bacffb0f0a6f41a97206bbb9c61b8bc8259'
+          assert hashlib.sha256(data).hexdigest()=='20683abaae445114de7ac782dcf8f439da643946e56139440c37020635ee992a'
           target=Path(os.environ['RUNNER_TEMP'])/'brs-private';target.mkdir(mode=0o700)
           with zipfile.ZipFile(io.BytesIO(data)) as z:
-              assert set(z.namelist())=={'history_diagnostic.py', 'eod_repair.py', 'eod_evidence.json', 'eod_snapshot.json', 'eod_update.py', 'history_fill.py', 'cache_load.py', 'test_brs.py', 'NABZ_SYMBOLS.csv', 'brs_shadow.py', 'history_seed.json', 'TSETMC_COLLECTOR_FINAL_V4.py'}
+              assert set(z.namelist())=={'eod_compare.py', 'history_diagnostic.py', 'eod_repair.py', 'eod_evidence.json', 'eod_snapshot.json', 'eod_update.py', 'history_fill.py', 'cache_load.py', 'test_brs.py', 'NABZ_SYMBOLS.csv', 'brs_shadow.py', 'history_seed.json', 'TSETMC_COLLECTOR_FINAL_V4.py'}
               z.extractall(target)
           PY2
       - name: Offline checks
@@ -74,6 +74,20 @@ jobs:
         with:
           name: brs-history-diagnostic
           path: /tmp/brs-shadow-output/history-diagnostic.json
+          if-no-files-found: error
+      - name: Compare fresh market volumes (read only)
+        if: inputs.mode == 'compare'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
+          BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
+          BRS_EOD_SESSION: ${{ inputs.eod_session }}
+        run: python "$RUNNER_TEMP/brs-private/eod_compare.py"
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.mode == 'compare'
+        with:
+          name: brs-eod-compare
+          path: /tmp/brs-shadow-output/compare-*.json
           if-no-files-found: error
       - name: Fill missing history
         if: inputs.mode == 'history'
