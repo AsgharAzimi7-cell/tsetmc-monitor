@@ -56,7 +56,7 @@ jobs:
           sys.path.insert(0,'github_support')
           from source_crypto import decode_key,decrypt
           data=decrypt(Path('collector_source_brs_shadow_rc2.enc').read_bytes(),decode_key(os.environ['NABZ_CODE_KEY']))
-          assert hashlib.sha256(data).hexdigest()=='873eb8b0d81d6b7a1fa8e72773cf3d9f474cac3667f3e1b9b7eb85773db41bc1'
+          assert hashlib.sha256(data).hexdigest()=='c248a277a35fb505e0cfa0b20bb59f723cdb83eade4d292ecd6b3a7dc7fa8c3b'
           target=Path(os.environ['RUNNER_TEMP'])/'brs-private';target.mkdir(mode=0o700)
           with zipfile.ZipFile(io.BytesIO(data)) as z:
               assert set(z.namelist())=={'tsetmc_history_probe.py', 'eod_compare.py', 'history_diagnostic.py', 'eod_repair.py', 'eod_evidence.json', 'eod_snapshot.json', 'eod_update.py', 'history_fill.py', 'cache_load.py', 'test_brs.py', 'NABZ_SYMBOLS.csv', 'brs_shadow.py', 'history_seed.json', 'TSETMC_COLLECTOR_FINAL_V4.py'}
@@ -64,10 +64,12 @@ jobs:
           PY2
       - name: Offline checks
         run: python "$RUNNER_TEMP/brs-private/test_brs.py"
-      - name: Direct TSETMC history probe (read only)
+      - name: Proxy TSETMC history probe (read only)
         if: inputs.mode == 'tse_history'
         env:
           BRS_EOD_SESSION: ${{ inputs.eod_session }}
+          TSETMC_PROXY: ${{ secrets.TSETMC_PROXY }}
+          TSETMC_PROXIES: ${{ secrets.TSETMC_PROXIES }}
         run: python "$RUNNER_TEMP/brs-private/tsetmc_history_probe.py"
       - uses: actions/upload-artifact@v4
         if: always() && inputs.mode == 'tse_history'
