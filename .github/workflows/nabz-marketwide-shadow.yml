@@ -1,23 +1,46 @@
-name: NABZ BRS Guard 10-Minute Shadow
+name: NABZ BRS Marketwide Shadow RC1
 on:
+  schedule:
+    - cron: '30 4 * * 0-3,6'
   workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [live, eod, compare, tse_history, tse_sync]
+        default: tse_sync
+      prior_session:
+        description: 'Previous completed trading session YYYYMMDD (Gregorian)'
+        default: '20261216'
+        required: true
+      eod_session:
+        description: 'Completed session YYYYMMDD'
+        default: '20261219'
+      history_budget:
+        description: 'Maximum history requests (0-600)'
+        default: '0'
+        required: true
 permissions:
   contents: read
+  actions: read
 concurrency:
-  group: nabz-brs-guard-10min
+  group: ${{ inputs.mode == 'live' && 'nabz-marketwide-live' || 'nabz-marketwide-shadow' }}
   cancel-in-progress: false
 jobs:
   shadow:
     runs-on: ubuntu-latest
-    timeout-minutes: 18
+    timeout-minutes: 240
     env:
-      BRS_OUTPUT: /tmp/brs-guard-output
-      BRS_RUN_BUDGET: '21'
-      BRS_LIVE_CYCLES: '21'
-      BRS_CACHE_JSON: /tmp/no-history-cache.json
+      NABZ_DATA_DIR: /tmp/brs-isolated-db
+      NABZ_REQUIRE_EXISTING_DB: '0'
       TELEGRAM_BOT_TOKEN: ''
       TELEGRAM_CHAT_ID: ''
       TELEGRAM_CHANNEL_ID: ''
+      BRS_OUTPUT: /tmp/brs-shadow-output
+      BRS_RUN_BUDGET: '430'
+      BRS_LIVE_CYCLES: '420'
+      BRS_PRIOR_SESSION: ${{ inputs.prior_session }}
+      BRS_CACHE_JSON: /tmp/brs-history-cache.json
+      PYTHONPATH: ${{ github.workspace }}/github_support
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,38 +49,150 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install requests openpyxl cryptography
-      - name: Decrypt and verify isolated Guard package
+      - name: Decrypt exact candidate
         env:
           NABZ_CODE_KEY: ${{ secrets.NABZ_CODE_KEY }}
         run: |
           python - <<'PY2'
-          import os,sys,hashlib,zipfile,io
+          import sys,os,hashlib,zipfile,io
           from pathlib import Path
           sys.path.insert(0,'github_support')
           from source_crypto import decode_key,decrypt
-          data=decrypt(Path('collector_source_brs_guard_10min.enc').read_bytes(),decode_key(os.environ['NABZ_CODE_KEY']))
-          assert hashlib.sha256(data).hexdigest()=='9849411ead617b6de7e85bc3af5b37223bae237bf151f2530964f035224411f1'
-          expected={'README_FA.txt', 'eod_update.py', 'NABZ_SYMBOLS.csv', 'eod_compare.py', 'test_brs.py', 'eod_repair.py', 'brs_shadow.py', 'TSETMC_COLLECTOR_FINAL_V4.py', 'history_fill.py', 'eod_snapshot.json'}
+          data=decrypt(Path('collector_source_brs_shadow_rc2.enc').read_bytes(),decode_key(os.environ['NABZ_CODE_KEY']))
+          assert hashlib.sha256(data).hexdigest()=='82d598fc1e091edf9360b138d0bb5180789dc9cdb6624f689a5192a9293156d2'
+          target=Path(os.environ['RUNNER_TEMP'])/'brs-private';target.mkdir(mode=0o700)
           with zipfile.ZipFile(io.BytesIO(data)) as z:
-              assert set(z.namelist())==expected
-              assert all(not n.startswith('/') and '..' not in Path(n).parts for n in z.namelist())
-              target=Path(os.environ['RUNNER_TEMP'])/'brs-guard-private'
-              target.mkdir(mode=0o700)
+              assert set(z.namelist())=={'tse_history_sync.py', 'tsetmc_history_probe.py', 'eod_compare.py', 'history_diagnostic.py', 'eod_repair.py', 'eod_evidence.json', 'eod_snapshot.json', 'eod_update.py', 'history_fill.py', 'cache_load.py', 'test_brs.py', 'NABZ_SYMBOLS.csv', 'brs_shadow.py', 'history_seed.json', 'TSETMC_COLLECTOR_FINAL_V4.py'}
               z.extractall(target)
           PY2
-      - name: Offline tests
-        working-directory: ${{ runner.temp }}/brs-guard-private
-        run: python -m unittest -v test_brs.py
-      - name: Run isolated 10-minute BRSAPI Guard shadow
+      - name: Offline checks
+        run: python "$RUNNER_TEMP/brs-private/test_brs.py"
+      - name: Synchronize completed TSETMC history
+        if: github.event_name == 'schedule' || inputs.mode == 'tse_sync'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
+          BRS_EOD_SESSION: ${{ inputs.eod_session }}
+          TSETMC_PROXY: ${{ secrets.TSETMC_PROXY }}
+          TSETMC_PROXIES: ${{ secrets.TSETMC_PROXIES }}
+        run: python "$RUNNER_TEMP/brs-private/tse_history_sync.py"
+      - uses: actions/upload-artifact@v4
+        if: success() && (github.event_name == 'schedule' || inputs.mode == 'tse_sync')
+        with:
+          name: brs-history-cache
+          path: |
+            /tmp/brs-shadow-output/history-cache.gpg
+            /tmp/brs-shadow-output/history-summary.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always() && (github.event_name == 'schedule' || inputs.mode == 'tse_sync')
+        with:
+          name: tse-history-sync-report
+          path: /tmp/brs-shadow-output/history-summary.json
+          if-no-files-found: warn
+      - name: Proxy TSETMC history probe (read only)
+        if: inputs.mode == 'tse_history'
+        env:
+          BRS_EOD_SESSION: ${{ inputs.eod_session }}
+          TSETMC_PROXY: ${{ secrets.TSETMC_PROXY }}
+          TSETMC_PROXIES: ${{ secrets.TSETMC_PROXIES }}
+        run: python "$RUNNER_TEMP/brs-private/tsetmc_history_probe.py"
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.mode == 'tse_history'
+        with:
+          name: tsetmc-history-probe
+          path: /tmp/brs-shadow-output/*.json
+          if-no-files-found: error
+      - name: Diagnose history date (one request, read only)
+        if: false # legacy BRS history diagnostic disabled
         env:
           BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
-        run: python "$RUNNER_TEMP/brs-guard-private/brs_shadow.py"
+        run: python "$RUNNER_TEMP/brs-private/history_diagnostic.py"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && inputs.mode == 'diagnose'
         with:
-          name: nabz-brs-guard-10min-${{ github.run_number }}
-          path: /tmp/brs-guard-output
-          if-no-files-found: warn
-      - name: Cleanup private source
+          name: brs-history-diagnostic
+          path: /tmp/brs-shadow-output/history-diagnostic.json
+          if-no-files-found: error
+      - name: Compare fresh market volumes (read only)
+        if: inputs.mode == 'compare'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
+          BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
+          BRS_EOD_SESSION: ${{ inputs.eod_session }}
+        run: python "$RUNNER_TEMP/brs-private/eod_compare.py"
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.mode == 'compare'
+        with:
+          name: brs-eod-compare
+          path: /tmp/brs-shadow-output/compare-*.json
+          if-no-files-found: error
+      - name: Fill missing history
+        if: false # legacy BRS history disabled
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
+          BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
+          BRS_RUN_BUDGET: ${{ inputs.history_budget }}
+        run: python "$RUNNER_TEMP/brs-private/history_fill.py"
+      - name: Reconcile latest completed session
+        if: inputs.mode == 'eod'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
+          BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
+          BRS_EOD_SESSION: ${{ inputs.eod_session }}
+        run: python "$RUNNER_TEMP/brs-private/eod_update.py"
+      - name: Repair seven daily histories
+        if: false # legacy BRS repair disabled
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
+          BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
+          BRS_EOD_SESSION: ${{ inputs.eod_session }}
+        run: python "$RUNNER_TEMP/brs-private/eod_repair.py"
+      - uses: actions/upload-artifact@v4
+        if: always() && (inputs.mode == 'eod' || inputs.mode == 'repair')
+        with:
+          name: brs-eod-report
+          path: |
+            /tmp/brs-shadow-output/eod-summary.json
+            /tmp/brs-shadow-output/eod-raw.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: success() && (inputs.mode == 'eod' || inputs.mode == 'repair')
+        with:
+          name: brs-history-cache
+          path: |
+            /tmp/brs-shadow-output/history-cache.gpg
+            /tmp/brs-shadow-output/history-summary.json
+          if-no-files-found: error
+      - name: Restore history cache
+        if: inputs.mode == 'live'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
+        run: python "$RUNNER_TEMP/brs-private/cache_load.py"
+      - name: Run isolated BRS shadow
+        if: inputs.mode == 'live' 
+        env:
+          BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
+        run: python "$RUNNER_TEMP/brs-private/brs_shadow.py"
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.mode == 'live'
+        with:
+          name: brs-marketwide-shadow-result
+          path: /tmp/brs-shadow-output
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.mode == 'history'
+        with:
+          name: brs-history-cache
+          path: |
+            /tmp/brs-shadow-output/history-cache.gpg
+            /tmp/brs-shadow-output/history-summary.json
+          if-no-files-found: error
+      - name: Cleanup source
         if: always()
-        run: rm -rf "$RUNNER_TEMP/brs-guard-private" /tmp/no-history-cache.json
+        run: rm -rf "$RUNNER_TEMP/brs-private" /tmp/brs-history-cache.json
