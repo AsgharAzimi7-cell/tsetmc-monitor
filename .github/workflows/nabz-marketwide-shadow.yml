@@ -56,10 +56,10 @@ jobs:
           sys.path.insert(0,'github_support')
           from source_crypto import decode_key,decrypt
           data=decrypt(Path('collector_source_brs_shadow_rc2.enc').read_bytes(),decode_key(os.environ['NABZ_CODE_KEY']))
-          assert hashlib.sha256(data).hexdigest()=='3055e38c1c969131e18f29dbb73bcd854dd73f4cac1936fc9c897be594a93d11'
+          assert hashlib.sha256(data).hexdigest()=='64f66e056f7174b88f60569b5fb65bacffb0f0a6f41a97206bbb9c61b8bc8259'
           target=Path(os.environ['RUNNER_TEMP'])/'brs-private';target.mkdir(mode=0o700)
           with zipfile.ZipFile(io.BytesIO(data)) as z:
-              assert set(z.namelist())=={'history_diagnostic.py', 'eod_repair.py', 'eod_evidence.json', 'eod_update.py', 'history_fill.py', 'cache_load.py', 'test_brs.py', 'NABZ_SYMBOLS.csv', 'brs_shadow.py', 'history_seed.json', 'TSETMC_COLLECTOR_FINAL_V4.py'}
+              assert set(z.namelist())=={'history_diagnostic.py', 'eod_repair.py', 'eod_evidence.json', 'eod_snapshot.json', 'eod_update.py', 'history_fill.py', 'cache_load.py', 'test_brs.py', 'NABZ_SYMBOLS.csv', 'brs_shadow.py', 'history_seed.json', 'TSETMC_COLLECTOR_FINAL_V4.py'}
               z.extractall(target)
           PY2
       - name: Offline checks
@@ -83,7 +83,7 @@ jobs:
           BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
           BRS_RUN_BUDGET: ${{ inputs.history_budget }}
         run: python "$RUNNER_TEMP/brs-private/history_fill.py"
-      - name: Verify and append completed session
+      - name: Reconcile latest completed session
         if: inputs.mode == 'eod'
         env:
           GH_TOKEN: ${{ github.token }}
