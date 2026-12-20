@@ -10,11 +10,11 @@ on:
         default: tse_sync
       prior_session:
         description: 'Previous completed trading session YYYYMMDD (Gregorian)'
-        default: '20261216'
+        default: '20261220'
         required: true
       eod_session:
         description: 'Completed session YYYYMMDD'
-        default: '20261219'
+        default: '20261220'
       history_budget:
         description: 'Maximum history requests (0-600)'
         default: '0'
@@ -59,7 +59,7 @@ jobs:
           sys.path.insert(0,'github_support')
           from source_crypto import decode_key,decrypt
           data=decrypt(Path('collector_source_brs_shadow_rc2.enc').read_bytes(),decode_key(os.environ['NABZ_CODE_KEY']))
-          assert hashlib.sha256(data).hexdigest()=='82d598fc1e091edf9360b138d0bb5180789dc9cdb6624f689a5192a9293156d2'
+          assert hashlib.sha256(data).hexdigest()=='a937022a99f3cda4b61c2c48ce112deef0840c6b6853ecc26cb26d0a38326929'
           target=Path(os.environ['RUNNER_TEMP'])/'brs-private';target.mkdir(mode=0o700)
           with zipfile.ZipFile(io.BytesIO(data)) as z:
               assert set(z.namelist())=={'tse_history_sync.py', 'tsetmc_history_probe.py', 'eod_compare.py', 'history_diagnostic.py', 'eod_repair.py', 'eod_evidence.json', 'eod_snapshot.json', 'eod_update.py', 'history_fill.py', 'cache_load.py', 'test_brs.py', 'NABZ_SYMBOLS.csv', 'brs_shadow.py', 'history_seed.json', 'TSETMC_COLLECTOR_FINAL_V4.py'}
