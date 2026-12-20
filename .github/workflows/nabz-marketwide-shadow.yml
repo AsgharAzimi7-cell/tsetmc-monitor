@@ -4,7 +4,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [history, live, eod, repair, diagnose, compare]
+        options: [history, live, eod, repair, diagnose, compare, tse_history]
         default: history
       prior_session:
         description: 'Previous completed trading session YYYYMMDD (Gregorian)'
@@ -56,14 +56,25 @@ jobs:
           sys.path.insert(0,'github_support')
           from source_crypto import decode_key,decrypt
           data=decrypt(Path('collector_source_brs_shadow_rc2.enc').read_bytes(),decode_key(os.environ['NABZ_CODE_KEY']))
-          assert hashlib.sha256(data).hexdigest()=='20683abaae445114de7ac782dcf8f439da643946e56139440c37020635ee992a'
+          assert hashlib.sha256(data).hexdigest()=='873eb8b0d81d6b7a1fa8e72773cf3d9f474cac3667f3e1b9b7eb85773db41bc1'
           target=Path(os.environ['RUNNER_TEMP'])/'brs-private';target.mkdir(mode=0o700)
           with zipfile.ZipFile(io.BytesIO(data)) as z:
-              assert set(z.namelist())=={'eod_compare.py', 'history_diagnostic.py', 'eod_repair.py', 'eod_evidence.json', 'eod_snapshot.json', 'eod_update.py', 'history_fill.py', 'cache_load.py', 'test_brs.py', 'NABZ_SYMBOLS.csv', 'brs_shadow.py', 'history_seed.json', 'TSETMC_COLLECTOR_FINAL_V4.py'}
+              assert set(z.namelist())=={'tsetmc_history_probe.py', 'eod_compare.py', 'history_diagnostic.py', 'eod_repair.py', 'eod_evidence.json', 'eod_snapshot.json', 'eod_update.py', 'history_fill.py', 'cache_load.py', 'test_brs.py', 'NABZ_SYMBOLS.csv', 'brs_shadow.py', 'history_seed.json', 'TSETMC_COLLECTOR_FINAL_V4.py'}
               z.extractall(target)
           PY2
       - name: Offline checks
         run: python "$RUNNER_TEMP/brs-private/test_brs.py"
+      - name: Direct TSETMC history probe (read only)
+        if: inputs.mode == 'tse_history'
+        env:
+          BRS_EOD_SESSION: ${{ inputs.eod_session }}
+        run: python "$RUNNER_TEMP/brs-private/tsetmc_history_probe.py"
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.mode == 'tse_history'
+        with:
+          name: tsetmc-history-probe
+          path: /tmp/brs-shadow-output/tsetmc-history-probe.json
+          if-no-files-found: error
       - name: Diagnose history date (one request, read only)
         if: inputs.mode == 'diagnose'
         env:
