@@ -29,19 +29,25 @@ permissions:
 
 # Same group as V3; never cancel a running database writer to start another.
 concurrency:
-  group: nabz-collector
+  group: ${{ github.ref == 'refs/heads/nabz-brs-check' && 'nabz-brs-offline' || 'nabz-collector' }}
   cancel-in-progress: false
 
 jobs:
   collect:
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      (github.ref == 'refs/heads/main' && vars.NABZ_BRS_RELEASE == 'BRS-14051005-R2') ||
+      (github.ref == 'refs/heads/nabz-brs-check' && github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 350
     env:
       NABZ_DATA_DIR: ${{ github.workspace }}/runtime
+      BRS_CACHE_JSON: /tmp/nabz-brs-cache.json
+      PYTHONDONTWRITEBYTECODE: '1'
       PYTHONUNBUFFERED: '1'
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -77,24 +83,56 @@ jobs:
             echo 'Remove the old plaintext collector from the public repository first.'
             exit 1
           fi
-          python github_support/source_crypto.py open collector_source.enc "$RUNNER_TEMP/nabz-private"
+          python - <<'PY'
+          import sys,os,zipfile,io,hashlib
+          from pathlib import Path
+          sys.path.insert(0,'github_support')
+          import source_crypto as cr
+          key=cr.decode_key(os.environ['NABZ_CODE_KEY'])
+          old=cr.decrypt(Path('collector_source.enc').read_bytes(),key)
+          identity=cr.legacy_history_identity(old)
+          data=cr.decrypt(Path('collector_source_brs.enc').read_bytes(),key)
+          if hashlib.sha256(data).hexdigest()!='d36842de5537ee9bfdcb1100d0759a3b96e2ba2f5132d6b9a7b493f42cbf0aca':raise SystemExit('Release checksum mismatch')
+          dest=Path(os.environ['RUNNER_TEMP'])/'nabz-private'
+          cr.unpack(data,dest)
+          cr.install_history_identity(dest,identity)
+          PY
       - name: Restore database and latest report
         id: restore
         env:
           GH_TOKEN: ${{ github.token }}
           NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
-          MIGRATE_V3: ${{ inputs.migrate_v3 || false }}
+          MIGRATE_V3: 'false'
         run: python github_support/state.py restore
+      - name: Read existing BRS cache and rehearse on a copy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
+        run: |
+          set -eu
+          umask 077
+          if [[ ! -f "$NABZ_DATA_DIR/TSETMC_LOCAL_HISTORY.db" ]]; then exit 1; fi
+          python "$RUNNER_TEMP/nabz-private/cache_import.py"
+          unset GH_TOKEN NABZ_DB_KEY
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            python "$RUNNER_TEMP/nabz-private/check_db.py"
+          fi
       - name: Run collector and 24h bot (one time slice)
         id: service
+        if: github.ref == 'refs/heads/main' && success()
         env:
           GH_TOKEN: ${{ github.token }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
           TELEGRAM_ADMIN_INBOX_ID: ${{ secrets.TELEGRAM_ADMIN_INBOX_ID }}
-          TSETMC_PROXY: ${{ secrets.TSETMC_PROXY }}
-          TSETMC_PROXIES: ${{ secrets.TSETMC_PROXIES }}
+          BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
+          NABZ_BRS_RELEASE: ${{ vars.NABZ_BRS_RELEASE }}
+          NABZ_V15_PUBLISH: ${{ vars.NABZ_BRS_PUBLISH }}
+          BRS_VALIDATED_RULES: ${{ vars.BRS_VALIDATED_RULES }}
+          NABZ_BRS_EOD: ${{ vars.NABZ_BRS_EOD }}
+          BRS_OFFSET_DAY: ${{ vars.BRS_OFFSET_DAY }}
+          BRS_ALREADY_USED: ${{ vars.BRS_ALREADY_USED || '0' }}
           TELEGRAM_CHANNEL_USERNAME: NabzTablo
           NABZ_MARKET_HOLIDAYS: ${{ vars.NABZ_MARKET_HOLIDAYS }}
           COLLECTOR_MODE: '1'
@@ -106,6 +144,10 @@ jobs:
         run: |
           set -eu
           umask 077
+          test -n "$BRSAPI_KEY" || exit 1
+          if [[ -z "$TELEGRAM_BOT_TOKEN" || ! "$TELEGRAM_CHAT_ID" =~ ^[0-9]+$ || -z "$TELEGRAM_CHANNEL_ID" || -z "$TELEGRAM_ADMIN_INBOX_ID" ]]; then
+            echo "Missing or invalid bot configuration"; exit 1
+          fi
           gate=$(python github_support/state.py gate)
           if [[ "$gate" == 0 ]]; then echo "Maintenance pause: use Run workflow to resume"; exit 0; fi
           seconds=$(python github_support/state.py seconds)
@@ -139,7 +181,7 @@ jobs:
             remaining=$((end - SECONDS))
             if (( remaining <= 0 )); then echo 'Scheduled handoff'; exit 0; fi
             set +e
-            timeout --signal=TERM --kill-after=480s "${remaining}s" python -u "$RUNNER_TEMP/nabz-private/TSETMC_COLLECTOR_FINAL_V4.py"
+            timeout --signal=TERM --kill-after=480s "${remaining}s" python -u "$RUNNER_TEMP/nabz-private/launcher.py"
             rc=$?
             set -e
             if [[ "$rc" == 124 ]]; then echo 'Scheduled handoff'; exit 0; fi
@@ -155,10 +197,14 @@ jobs:
       - name: Remove temporary private source
         if: always()
         shell: bash
-        run: rm -rf -- "$RUNNER_TEMP/nabz-private" "$RUNNER_TEMP/nabz-history"
+        run: |
+          rm -rf -- "$BRS_CACHE_JSON" "$RUNNER_TEMP/nabz-private" "$RUNNER_TEMP/nabz-history"
+          if [[ "$GITHUB_REF" == "refs/heads/nabz-brs-check" ]]; then
+            rm -rf -- "$GITHUB_WORKSPACE/runtime"
+          fi
       - name: Encrypt database and latest report
         id: seal
-        if: "!cancelled() && steps.restore.outcome == 'success'"
+        if: "!cancelled() && github.ref == 'refs/heads/main' && steps.restore.outcome == 'success' && steps.service.outcome != 'skipped'"
         env:
           NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
         run: python github_support/state.py seal
@@ -180,14 +226,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
       - name: Confirm safe stop to admin
-        if: "!cancelled() && steps.restore.outcome == 'success'"
+        if: "!cancelled() && github.ref == 'refs/heads/main' && steps.restore.outcome == 'success' && steps.service.outcome != 'skipped'"
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           STATE_SAVED: ${{ steps.save_state.outcome }}
         run: python github_support/state.py notify
       - name: Notify admin of failed execution (best effort)
-        if: "!cancelled() && failure()"
+        if: "!cancelled() && github.ref == 'refs/heads/main' && failure()"
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
