@@ -35,13 +35,16 @@ concurrency:
 jobs:
   collect:
     if: >-
-      (github.ref == 'refs/heads/main' && vars.NABZ_BRS_RELEASE == 'BRS-14051005-R2') ||
+      (github.ref == 'refs/heads/main' && vars.NABZ_BRS_RELEASE == 'BRS-14051005-R2.1') ||
       (github.ref == 'refs/heads/nabz-brs-check' && github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 350
     env:
       NABZ_DATA_DIR: ${{ github.workspace }}/runtime
       BRS_CACHE_JSON: /tmp/nabz-brs-cache.json
+      # One Tehran calendar for the copy rehearsal and the gated service.
+      NABZ_MARKET_HOLIDAYS: ${{ vars.NABZ_MARKET_HOLIDAYS }}
+      NABZ_MARKET_OPEN_DAYS: ${{ vars.NABZ_MARKET_OPEN_DAYS }}
       PYTHONDONTWRITEBYTECODE: '1'
       PYTHONUNBUFFERED: '1'
     steps:
@@ -92,7 +95,7 @@ jobs:
           old=cr.decrypt(Path('collector_source.enc').read_bytes(),key)
           identity=cr.legacy_history_identity(old)
           data=cr.decrypt(Path('collector_source_brs.enc').read_bytes(),key)
-          if hashlib.sha256(data).hexdigest()!='d36842de5537ee9bfdcb1100d0759a3b96e2ba2f5132d6b9a7b493f42cbf0aca':raise SystemExit('Release checksum mismatch')
+          if hashlib.sha256(data).hexdigest()!='252b2fe26a87a8946ef83196e61ee723ca4e416934e8535102ffb26ae48b821d':raise SystemExit('Release checksum mismatch')
           dest=Path(os.environ['RUNNER_TEMP'])/'nabz-private'
           cr.unpack(data,dest)
           cr.install_history_identity(dest,identity)
@@ -108,7 +111,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
-          NABZ_MARKET_HOLIDAYS: '20261222,20261223'
         run: |
           set -eu
           umask 077
@@ -135,7 +137,6 @@ jobs:
           BRS_OFFSET_DAY: ${{ vars.BRS_OFFSET_DAY }}
           BRS_ALREADY_USED: ${{ vars.BRS_ALREADY_USED || '0' }}
           TELEGRAM_CHANNEL_USERNAME: NabzTablo
-          NABZ_MARKET_HOLIDAYS: ${{ vars.NABZ_MARKET_HOLIDAYS }}
           COLLECTOR_MODE: '1'
           COLLECTOR_CONTINUOUS: '1'
           NABZ_REQUIRE_EXISTING_DB: '1'
