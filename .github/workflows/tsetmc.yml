@@ -108,6 +108,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
+          NABZ_MARKET_HOLIDAYS: '20261222,20261223'
         run: |
           set -eu
           umask 077
