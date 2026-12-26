@@ -60,7 +60,7 @@ jobs:
           from source_crypto import decode_key,decrypt
           data=decrypt(Path('collector_source_brs_shadow_rc2.enc').read_bytes(),decode_key(os.environ['NABZ_CODE_KEY']))
           print("ACTUAL_ZIP_SHA256:", hashlib.sha256(data).hexdigest(), flush=True)
-          assert hashlib.sha256(data).hexdigest()=='a937022a99f3cda4b61c2c48ce112deef0840c6b6853ecc26cb26d0a38326929'
+          assert hashlib.sha256(data).hexdigest()=='fb1f4e1847cbfbadea22915d0159a773b0a4b01f7be897ab75c6bdedd118aea0'
           target=Path(os.environ['RUNNER_TEMP'])/'brs-private';target.mkdir(mode=0o700)
           with zipfile.ZipFile(io.BytesIO(data)) as z:
               assert set(z.namelist())=={'tse_history_sync.py', 'tsetmc_history_probe.py', 'eod_compare.py', 'history_diagnostic.py', 'eod_repair.py', 'eod_evidence.json', 'eod_snapshot.json', 'eod_update.py', 'history_fill.py', 'cache_load.py', 'test_brs.py', 'NABZ_SYMBOLS.csv', 'brs_shadow.py', 'history_seed.json', 'TSETMC_COLLECTOR_FINAL_V4.py'}
