@@ -1,243 +1,223 @@
+# Temporary manual test in nabz-brs-check only. Never merge this file.
 name: TSETMC Automatic Collector
-
 on:
-  schedule:
-    # UTC; all seven days. No planned handoff during the Tehran market session.
-    # Tehran handoffs: 03:17, 07:37, 12:55, 17:47, 22:37.
-    - cron: '7 4 * * *'
-    - cron: '25 9 * * *'
-    - cron: '17 14 * * *'
-    - cron: '7 19 * * *'
-    - cron: '47 23 * * *'
-    # One fallback trigger per handoff, ten minutes later; same serialized group.
-    - cron: '17 4 * * *'
-    - cron: '35 9 * * *'
-    - cron: '27 14 * * *'
-    - cron: '17 19 * * *'
-    - cron: '57 23 * * *'
   workflow_dispatch:
     inputs:
       migrate_v3:
-        description: 'First V4 run only: restore latest encrypted V3 database'
+        description: 'Leave unchecked. No migration or messaging is permitted.'
         required: false
         type: boolean
         default: false
-
 permissions:
   contents: read
   actions: read
-
-# Same group as V3; never cancel a running database writer to start another.
 concurrency:
-  group: ${{ github.ref == 'refs/heads/nabz-brs-check' && 'nabz-brs-offline' || 'nabz-collector' }}
+  group: nabz-marketwide-live
   cancel-in-progress: false
-
 jobs:
-  collect:
+  shadow:
     if: >-
-      (github.ref == 'refs/heads/main' && vars.NABZ_BRS_RELEASE == 'BRS-14051005-R2.1') ||
-      (github.ref == 'refs/heads/nabz-brs-check' && github.event_name == 'workflow_dispatch')
+      github.repository == 'AsgharAzimi7-cell/tsetmc-monitor' &&
+      github.ref == 'refs/heads/nabz-brs-check' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.run_attempt == '1' &&
+      !inputs.migrate_v3
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 310
     env:
-      NABZ_DATA_DIR: ${{ github.workspace }}/runtime
-      BRS_CACHE_JSON: /tmp/nabz-brs-cache.json
-      # One Tehran calendar for the copy rehearsal and the gated service.
-      NABZ_MARKET_HOLIDAYS: ${{ vars.NABZ_MARKET_HOLIDAYS }}
-      NABZ_MARKET_OPEN_DAYS: ${{ vars.NABZ_MARKET_OPEN_DAYS }}
       PYTHONDONTWRITEBYTECODE: '1'
       PYTHONUNBUFFERED: '1'
+      NABZ_MARKET_HOLIDAYS: ${{ vars.NABZ_MARKET_HOLIDAYS }}
+      NABZ_MARKET_OPEN_DAYS: ${{ vars.NABZ_MARKET_OPEN_DAYS }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /collector_source_brs.enc
+            /github_support/source_crypto.py
+            /.github/workflows/tsetmc.yml
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install -r requirements.txt
-      - name: Install Amiri font for Persian flow charts
-        continue-on-error: true
-        timeout-minutes: 3
-        shell: bash
+      - name: Set up the isolated runner
         run: |
           set -eu
-          if ! fc-list | grep -F 'Amiri:' >/dev/null; then
-            sudo apt-get install -y --no-install-recommends fonts-hosny-amiri || {
-              sudo apt-get update
-              sudo apt-get install -y --no-install-recommends fonts-hosny-amiri
-            }
-          fi
-          python - <<'PYFONT'
-          from PIL import ImageFont, features
-          assert features.check_feature('raqm'), 'Pillow RAQM unavailable'
-          for name in ('Amiri-Regular.ttf', 'Amiri-Bold.ttf'):
-              font = ImageFont.truetype(name, 24)
-              assert font.getname()[0] == 'Amiri', font.getname()
-              print('Verified chart font:', font.getname())
-          PYFONT
-      - name: Unlock private collector in runner temporary directory
+          umask 077
+          python -m pip install requests openpyxl Pillow 'cryptography>=44,<48'
+          mkdir -m 700 "$RUNNER_TEMP/nabz-shadow-r21"
+          echo "NABZ_DATA_DIR=$RUNNER_TEMP/nabz-shadow-r21/db" >> "$GITHUB_ENV"
+          echo "TEST_RUNNER=$RUNNER_TEMP/nabz-shadow-r21/private/exercise.py" >> "$GITHUB_ENV"
+      - name: Verify the exact R2.1 encrypted engine
         env:
           NABZ_CODE_KEY: ${{ secrets.NABZ_CODE_KEY }}
-        shell: bash
         run: |
           set -eu
           umask 077
-          if [[ -f TSETMC_COLLECTOR_FINAL_V4.py ]]; then
-            echo 'Remove the old plaintext collector from the public repository first.'
-            exit 1
-          fi
           python - <<'PY'
-          import sys,os,zipfile,io,hashlib
           from pathlib import Path
+          import sys,hashlib,base64,os,zlib
           sys.path.insert(0,'github_support')
           import source_crypto as cr
-          key=cr.decode_key(os.environ['NABZ_CODE_KEY'])
-          old=cr.decrypt(Path('collector_source.enc').read_bytes(),key)
-          identity=cr.legacy_history_identity(old)
-          data=cr.decrypt(Path('collector_source_brs.enc').read_bytes(),key)
-          if hashlib.sha256(data).hexdigest()!='252b2fe26a87a8946ef83196e61ee723ca4e416934e8535102ffb26ae48b821d':raise SystemExit('Release checksum mismatch')
-          dest=Path(os.environ['RUNNER_TEMP'])/'nabz-private'
-          cr.unpack(data,dest)
-          cr.install_history_identity(dest,identity)
+          key=cr.decode_key(os.environ.pop('NABZ_CODE_KEY'))
+          package=cr.decrypt(Path('collector_source_brs.enc').read_bytes(),key)
+          if hashlib.sha256(package).hexdigest()!='252b2fe26a87a8946ef83196e61ee723ca4e416934e8535102ffb26ae48b821d':
+              raise SystemExit('Expected the verified R2.1 collector_source_brs.enc')
+          dst=Path(os.environ['TEST_RUNNER'])
+          cr.unpack(package,dst.parent)
+          buf=Path('.github/workflows/tsetmc.yml').read_text(encoding='utf-8-sig')
+          blob=base64.b64decode(buf.split('\n# SEALED TEST\n',1)[1].replace('# ',''))
+          driver=zlib.decompress(cr.decrypt(blob,key))
+          if hashlib.sha256(driver).hexdigest()!='b21c3e9a9b846ba38959e05fd735420e47944ed2d364c7e999e86704eaff8a5c':raise SystemExit('Check failed')
+          dst.write_bytes(driver)
           PY
-      - name: Restore database and latest report
-        id: restore
+      - name: Select replay or wait for the dated history from TSE sync
+        id: dataset
         env:
           GH_TOKEN: ${{ github.token }}
-          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
-          MIGRATE_V3: 'false'
-        run: python github_support/state.py restore
-      - name: Read existing BRS cache and rehearse on a copy
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
-        run: |
-          set -eu
-          umask 077
-          if [[ ! -f "$NABZ_DATA_DIR/TSETMC_LOCAL_HISTORY.db" ]]; then exit 1; fi
-          python "$RUNNER_TEMP/nabz-private/cache_import.py"
-          unset GH_TOKEN NABZ_DB_KEY
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            python "$RUNNER_TEMP/nabz-private/check_db.py"
-          fi
-      - name: Run collector and 24h bot (one time slice)
-        id: service
-        if: github.ref == 'refs/heads/main' && success()
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
-          TELEGRAM_ADMIN_INBOX_ID: ${{ secrets.TELEGRAM_ADMIN_INBOX_ID }}
-          BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
-          NABZ_BRS_RELEASE: ${{ vars.NABZ_BRS_RELEASE }}
-          NABZ_V15_PUBLISH: ${{ vars.NABZ_BRS_PUBLISH }}
-          BRS_VALIDATED_RULES: ${{ vars.BRS_VALIDATED_RULES }}
-          NABZ_BRS_EOD: ${{ vars.NABZ_BRS_EOD }}
-          BRS_OFFSET_DAY: ${{ vars.BRS_OFFSET_DAY }}
-          BRS_ALREADY_USED: ${{ vars.BRS_ALREADY_USED || '0' }}
-          TELEGRAM_CHANNEL_USERNAME: NabzTablo
-          COLLECTOR_MODE: '1'
-          COLLECTOR_CONTINUOUS: '1'
-          NABZ_REQUIRE_EXISTING_DB: '1'
-          SNAPSHOT_SECONDS: '30'
-          HEAVY_REFRESH_SECONDS: '300'
-        shell: bash
-        run: |
-          set -eu
-          umask 077
-          test -n "$BRSAPI_KEY" || exit 1
-          if [[ -z "$TELEGRAM_BOT_TOKEN" || ! "$TELEGRAM_CHAT_ID" =~ ^[0-9]+$ || -z "$TELEGRAM_CHANNEL_ID" || -z "$TELEGRAM_ADMIN_INBOX_ID" ]]; then
-            echo "Missing or invalid bot configuration"; exit 1
-          fi
-          gate=$(python github_support/state.py gate)
-          if [[ "$gate" == 0 ]]; then echo "Maintenance pause: use Run workflow to resume"; exit 0; fi
-          seconds=$(python github_support/state.py seconds)
-          echo "Time slice until next scheduled handoff: $seconds seconds"
-          if [[ "$seconds" == 0 ]]; then echo "Handoff boundary; save restored state only"; exit 0; fi
-          # Release is persistent; runner copy is disposable and never included in state.
-          export NABZ_ARCHIVE_ENC="$RUNNER_TEMP/nabz-history/nabz-market-history.enc"
-          mkdir -p "$(dirname "$NABZ_ARCHIVE_ENC")"
-          rm -f "$NABZ_ARCHIVE_ENC.failed"
-          (
-            if timeout 240s gh release download nabz-history-v1 --repo "$GITHUB_REPOSITORY" --pattern nabz-market-history.enc --output "$NABZ_ARCHIVE_ENC.part"; then
-              mv "$NABZ_ARCHIVE_ENC.part" "$NABZ_ARCHIVE_ENC"
-              echo 'Historical release downloaded'
-            else
-              rm -f "$NABZ_ARCHIVE_ENC.part"
-              touch "$NABZ_ARCHIVE_ENC.failed"
-              echo 'Historical release unavailable; own data remains active'
-            fi
-          ) &
-          archive_pid=$!
-          unset GH_TOKEN
-          # Read-only health diagnostics, independent of encrypted collector source.
-          python -u github_support/health.py monitor --period 300 &
-          health_pid=$!
-          cleanup_health() { kill "$health_pid" "$archive_pid" 2>/dev/null || true; wait "$health_pid" 2>/dev/null || true; wait "$archive_pid" 2>/dev/null || true; }
-          trap cleanup_health EXIT
-          # At most one restart after a process failure, inside the ORIGINAL time slice.
-          # Do not retry a manual maintenance stop or cross the next scheduled boundary.
-          end=$((SECONDS + seconds))
-          for attempt in 1 2; do
-            remaining=$((end - SECONDS))
-            if (( remaining <= 0 )); then echo 'Scheduled handoff'; exit 0; fi
-            set +e
-            timeout --signal=TERM --kill-after=480s "${remaining}s" python -u "$RUNNER_TEMP/nabz-private/launcher.py"
-            rc=$?
-            set -e
-            if [[ "$rc" == 124 ]]; then echo 'Scheduled handoff'; exit 0; fi
-            if [[ -f "$NABZ_DATA_DIR/.saveandstop" ]]; then echo 'Maintenance stop'; exit "$rc"; fi
-            if [[ "$(GITHUB_EVENT_NAME=schedule python github_support/state.py gate)" == 0 ]]; then echo 'Maintenance pause'; exit "$rc"; fi
-            if [[ "$rc" == 0 ]] && (( end - SECONDS <= 5 )); then echo 'Scheduled handoff'; exit 0; fi
-            echo "Collector exited early: rc=$rc attempt=$attempt"
-            if (( attempt == 2 || end - SECONDS <= 35 )); then
-              if [[ "$rc" == 0 ]]; then exit 1; else exit "$rc"; fi
-            fi
-            sleep 30
-          done
-      - name: Remove temporary private source
-        if: always()
-        shell: bash
-        run: |
-          rm -rf -- "$BRS_CACHE_JSON" "$RUNNER_TEMP/nabz-private" "$RUNNER_TEMP/nabz-history"
-          if [[ "$GITHUB_REF" == "refs/heads/nabz-brs-check" ]]; then
-            rm -rf -- "$GITHUB_WORKSPACE/runtime"
-          fi
-      - name: Encrypt database and latest report
-        id: seal
-        if: "!cancelled() && github.ref == 'refs/heads/main' && steps.restore.outcome == 'success' && steps.service.outcome != 'skipped'"
+        run: python "$TEST_RUNNER" inputs
+      - name: Unlock market history only
+        timeout-minutes: 2
         env:
           NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
-        run: python github_support/state.py seal
-      - name: Save encrypted state
-        id: save_state
-        if: "!cancelled() && steps.seal.outcome == 'success'"
+        run: python "$TEST_RUNNER" decrypt
+      - name: Check dates, completeness and IPOs without using the API
+        timeout-minutes: 4
+        env:
+          MODE: ${{ steps.dataset.outputs.mode }}
+        run: python "$TEST_RUNNER" "check-$MODE"
+      - name: Replay 05 Dey against the independent dated cache
+        if: steps.dataset.outputs.mode == 'replay'
+        timeout-minutes: 10
+        run: python "$TEST_RUNNER" replay
+      - name: Reserve the single live attempt
+        if: steps.dataset.outputs.mode == 'live'
         uses: actions/upload-artifact@v4
         with:
-          name: nabz-state-v4-${{ github.run_id }}-${{ github.run_attempt }}
-          path: handoff/*.gpg
+          name: nabz-r21-claim-20261227
+          path: ${{ runner.temp }}/nabz-shadow-r21/proof
           if-no-files-found: error
-          retention-days: 7
-      - name: Save new Excel reports
-        if: "!cancelled() && steps.seal.outcome == 'success'"
+          retention-days: 3
+      - name: Market shadow only
+        if: steps.dataset.outputs.mode == 'live'
+        env:
+          BRSAPI_KEY: ${{ secrets.BRSAPI_KEY }}
+        run: python "$TEST_RUNNER" live
+      - name: Collect only market diagnostics
+        if: always() && steps.dataset.outputs.mode != ''
         uses: actions/upload-artifact@v4
         with:
-          name: tsetmc-reports-${{ github.run_id }}-${{ github.run_attempt }}
-          path: new-reports/*.xlsx
-          if-no-files-found: ignore
-          retention-days: 30
-      - name: Confirm safe stop to admin
-        if: "!cancelled() && github.ref == 'refs/heads/main' && steps.restore.outcome == 'success' && steps.service.outcome != 'skipped'"
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          STATE_SAVED: ${{ steps.save_state.outcome }}
-        run: python github_support/state.py notify
-      - name: Notify admin of failed execution (best effort)
-        if: "!cancelled() && github.ref == 'refs/heads/main' && failure()"
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python github_support/health.py notify-failure
-        continue-on-error: true
+          name: nabz-r21-${{ steps.dataset.outputs.mode }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/nabz-shadow-r21/evidence/
+          if-no-files-found: warn
+          retention-days: 3
+      - name: Remove isolated files
+        if: always()
+        run: rm -rf -- "${RUNNER_TEMP:?}/nabz-shadow-r21"
+# SEALED TEST
+# TkFCWi1TT1VSQ0UtVjEA+thb4jzmdbrEX8+K3/DysVTduOAtAmT4QikLmPfvwxfh86zvHYTaOvAvIejEJWS9RFxe7RgjJIO2Yctz
+# U19RqZ6QnteSLTLiiiI3TgTsHfctnS30vV+Kn1WhrzalWl0uJi6Kq1MBolpVN5VcACKdnr7tjGZRZmesKvjnpWXBmUElOyiCvDGk
+# 2pPriMZVe9mrp9fqOICLOvqKlcSNeWDALnLU9QrXEmLXgLLKkalz/iqvvK+fnTVFPB2yoWwnKbU2O4H2Ud/MbDZVxb7KzaeNFqll
+# d/MjebcrJ5FbNF+dwvWaujB6iVfg9nxtOtnvp5yC25lWutn1L19NgfZ9AGycjcgip6TSqnZPjww9w2cKM0mPJHtS2lE+BCSJNFJi
+# g3+91dXim4kf524bzAk4Tt2NJK9oGesgCcIWAF+AWcfmoZ5eEPTV50hFnw2sBhmsFf/helDOS2E0fYbLSILVcHA4hAIZnyfXBit9
+# JtCyMQ8q5U8pz6RlOLov/UAz7ja+1XZpcb0bICYDu4sqqW8RCveaVpW5XZHSKF6Q5wtVaS9sPlU7oqP3I8zExCvAcM36FRgaY5TL
+# DbtGkKeAcgoP1KXlCTmKOk/gGfwAY18W1P6cTCAaBpLPmomTmIvnx1J/jJ0zs4rZ8N73aiPrnHr8CIk8d3bKaACBy52USfs9dHWJ
+# Xf+bJ0IrjEXjd2kmzlSenbbPmg37sqonczRInGNrwOm7+5QjIT0F1CmM+5d3y3hKqMleliHs+GWNLnWCU2+Ju3X6Ed1jataSKp1M
+# SYoqjP8SeKx9xvpeCu3ASxbBbPnOWM5dB/IHTYDLbNWlSqe3aC5xZ+I1Wj81U34cjlqjuRXLVtf22/sp+qo+xkrsLy8OcV8itaDV
+# SEE7uz8x03fdyy63J9shJAsKRTV+qUSJexhBcfeiReEewQ+IaYdf9BezfrZnwyGdHTPjzcyo9LsEBIg+SsllORlR6akVaLcmpPie
+# pjuo/JfJdmz41a9gZhflpaKrxaBZY272Zt9O2rTm9oNCfP3y1I6JzGQPPtOqDk3wBVlZcTuIVgseQNDh8apJfgpPdWmAxcFr30wq
+# vLkXfXygFZTJQLfxPdTooypGD4lC6k95EAKxYNUm9d1h8amNdls7IKcDXEmc9XOL/xPttq6ql58VGYlkcNBhB7f3fs5BInV9B24z
+# HLrrGNp1TpOC78yZw86Cc8NsOzgXtf2JuiC6IerAutqgvCszege5yaS1ACB9HjCtu8poGBb6h20lE7Ax88XTXat+GEk8UD61A/2I
+# mzo9LxU/EDVOonYuOFchP8+3h8lGV2y29XhitAozS5Nvc2APYoB4tsY3gYuIdIa2mhh3RrsX9/d3eG/DqXEP7ZQC+MxsrvhpyuXo
+# V3EqjpLrwMbsjPd98EGl3FS8eaTIZ8L/hZFm8ZX9GY3UKAsso9kMusHWynfVhvPt+V3chvxMrsosZj583oAJXZ+gco8ckZm9/7T1
+# HFSaOmDLh51KLiY/wl2UabmpGa17YCkEoNCcneKtGqVFDI6TO0rq1UqUvNwzsbmR/vrnzHJk2fTqUVkqidVXXBECNhAB2keYScFq
+# SYb97PHKRp/r5z04u+rX7G7hV259+xcISQtFjkSDk2SCd67h8oIHxLd4aZFAjY9Z+8cn8/u60pTuf0tcf9UFFC+IFy86U/oH/m2I
+# pO2yU7NQEchCGGFP5H4GcbrkXYpcQncqfeHj+ZyPSfrXDm6CNLCe4beKksFYSr8P/f39cS8zcPoGVJj8yN7WQdmthdbUmZD63t8g
+# FScYN0283/qOpky5RccSHfsIssKLsEe2HaQSqUlNZ+JOo0Uv1t2a/9dNqfIdOkZujUWxLV161FZUKKGzbPEKptaKb6sKDBebSxHe
+# o1PqWPC+45tlwAgqYhE69uP0d4X4wDd4ieHKDWfnGjYrVTuhfw2sCOlcV1S9jhQRCN0RwgoIYHVPhyXjrEaetQLSjyYhBssM3w1q
+# TKs2qBNS/avll+UzeaXxWO5n5LXffrrKWeA4ZplBKuwL2hqJP3/ljNjgeXepJwNlLDjzcIRb80o77hxYdchD4WInFY9JeGHJM9E9
+# yEVHU/i3ytqsk9fQBN9e2G4PQ1q1gnZoV9BSOyIJg+RwINa8x1xDJzji6hqZaurB9D5oqTzjGzeyyIw/JRvOcnBj4ig4yn2YMnLj
+# /QXM+k5FoWaGV36t2lGU9H+Cy92QTX6AlivR2eDqZNMg2skhjYLU07yllLaATWLp8Ck/DkVAVRKt30l0GpRWC3VtKDOf+ch0iE6y
+# aOa3ftkWIKH0YiCQtzH5bWUN/OGhQehn9KXx02y8/RhyJsSLRfmvnXsThLOUiWXKAyMtSKDeJ0QWscGxgpLZfKMCC0knRa70wzNg
+# +Osr6o5DwVjqqqSpsXNextWjJs9fEEolvbLXu64HTconq5M1BxTtucUv9Ardk/VKaTpniCZiJkci53aQaJ4vSxyjYg41rTmxg+Ri
+# WHqZiyirebGlA4EgyjLwuajG86Ehf/qp0+9rphtRIpSwhYAfMfQVV2+9JIqN/QgX+qRfRZpx4NI1hcdmQANBJ9U3B2zLEqt+z2s5
+# 7ABpEKWmyQUkHyski1B5erTD65jbzw/S5o66o33+y/gaxg/KeXZLvcm88BRS9uFrh+TlgqLrEnylFeLEdhaFKZcWsgvpuVV/r4dj
+# cTvBMTP8e3AtqlMy7NdEBCmgRUnig7HL+Tsd40pUDdWvc5u5/ehJomzf7bewVj6dUiyKcZfzbDULoEYfoGtRJnU0vO5vb2U5hMXf
+# yk6zPYSrw1yZ8/Ksodh/2zxlsGCB0RPFzhdFr5Re1AhAwKoXNX89sBvZtiuY++MWPdSbp2lD2PwT1AI8rxEnWVOQHqoMn6/15teh
+# GDy2j2nSmRkqR+2yEsvvw4jqmmMLyhi60JCpopYsllWsoCJ3M1L5MSLr+eD6TPlL40O0jzaUaGKXjAj78RFtKiqqBUrSNRiGnAty
+# +VU6M9ZrZmyP96KfVSkdVhbFuVyo4637YldElILEx0HOM3G40+Do4xWlTqqcsg2ttkupdC22JsVIaiwXcZNInZk/WtDed4z1HRxi
+# 8B+cFFryAHP8hXvYCoV5vSfRm/4wv/GnG5YReDn3mpH+WWs5lxKhtzApTAG/IBJq7lm9ICpkN3akwdDg9DOjj5lay2fjFVprZ0F9
+# w5Oech5DUmt5XwEW+QrYTg1JJAWsizSVoaYOdq2GpOFCbNQ9VBCQXX11amL+AeCM+C756+nwffcr1NRWPSQVHQ7kkiBAyHlnF45b
+# T3Irbd43nYm9LNTTS62eldgfpN+0oflXCWBbvB0YRRbke5I1ALLOUkrr/5J8U+p6lFzp5bzyWryKON7SK424xRvoHaBPptx7DjmF
+# b1SJLRD0GPKLt864Stw37eiCRSkRL9Orb8pkJslu/2YOu6X2T9iBBSs+t/yroUTPSM6d9krDpeFsCghkWHzjfze7oGuz+6B1zWbQ
+# 3UjH4V6awRFjB1YXxbvNC0/GF9/NMNjWxDzTboMHDh8iEXSg3aHJqiOv+ua0goquwFMihihH9p7yloVYtUEO9IuPYZSarvI5AksO
+# FTCmNcpfRqAF4hZsMkLz3JB2xXdrPgrxD0z9JfHWL2PRjY8ha3UDQb5kppD0gtMW2jLjBuRFZcMt8neblajEPSbfXH+wQOseVaIk
+# a4tFhL1RgklpG0uzsrLFUu5AXF5UloeZOQKYF0bi/JnBk7iEKUYZGoj011wrdjZY/5eFSy9R2JehExNmBCVhEyrDNu9RS1q4GWu2
+# ZClz+nO0hSmUZ1SunCPj0hK8HpoTCc6aFXksH8PPFgaaVcG6Se87FoBkqJThRZcHwlzv76uaa2lkta6QaUTs6D1nx7QCNtpjJcSI
+# /02/wraj03LVvEGmtNkFDDncR7cHGgmVA+RxfF7XfgCeD2EJh0ASDXpAT70LuTy6D+1DWlP2NcNd4BZu5Qa6VVGYlFWbX9FKJAnw
+# 4XOQyDKKsq9PVavWJNV7cs6Iv9g/SDcvpW+YVxWMihC75DyhdTTGrJ7V0RQj7of+lDfbSgmRWWnW1Bzh1AISAfubVSx1bxoVsufu
+# 6mEDImt9ZNte+6d0cLUCJc0QHN2mdsg2Rit8WX51VFopkgoCp+93XBxUzvF+xhxP9Fel6O1+1w4G9m5J7/69vKhBjDSQ1FRlqsYG
+# TXUZpkP/PVQPyTrRb5e77HP8lIx7C/0uBQhsqWzXVoNjz6K77EG2x+bLxsENKKbjKw9Ktubt63Rt+rkezqAr2zyUo2YjuIQBfVHd
+# cnIsVWx5Y4AvlJI99PpujSO35YVrIlKKdMhXh7XRFpg75Of4YHyaWdWdz3fsB+CAJIUzG0hbpjqAHt+ShBmweS35ObNLWWK4fnoP
+# AvGGZ7cCMGOuGtHOIBA373Gb6t3I6WaTNbRWsMS0BjkDFlS+teq3d35ezfpU3uCqMgq4+kIOQSQ1IQMq9gU0CtuR8dp2kdDkAojn
+# /oiUV2uoW8xLAw9xEJoYAXXhd5hsjf1ZuNcO7f81WjceQ9adGf4GbkJTZZyqLXWEEaFI9G/K9Qh0CtHWiZ+IBFsnYJmlCajFPQHl
+# E4pFoieuEnoN95QM42cdTEezkGHt1lYJAHgCbxPPx1FvQ0hFhAFfHzWE4c1pELLgJ3zqcwiTphFI3VZXqznrp4XAURTm+EDdGii4
+# 7fowcX7lV2KLo1YIwrIS3JQaz0tA/z2/MG3gKloBVrBNYtfq4Xzsj3UJ5C6vIuLg+GbDW7uADHB6cTmFr4BE+Q9XwrwdrkSHTLXC
+# M3g2l1WfXNCCUTLLnk488pZsx/WlON2/fcxFb5PpLWfLTq6TVR48Ue2YhNw0YaWcBVM3y+JkkXdvruIzEgmWm7LkO8OnNY4YR3y1
+# c+EHxM1NYeExAX23+MKHq8NxT1sfCQSwPRRlQIUdU6m+SlpsRnO/AaqBhx2fx4Un6lpplbpIBo7y414ljmctG0cnJLpYpc5zAPTj
+# 1Tb9ocelTLMoo7GeHI3nlshfydqRN/7zjZfuMrNvjfnAfO9kPlmHosaqlQ6QGmIn08zQJaEKgrk9NuMRodpCt4HW7dy3xRftL2HR
+# Y2I+qFFmi6QNiu9itJsZBQKuZSUCwLd3oDkz12sfUJECOM65z9trkWMeygUXaHloJpC/DzsZDX1B33G6dHMobGbf6iHLveWJAt3K
+# NA37x65zFneRC7ZByJh1weuRWLnaETm+2YhITZtDoNZZ9JwH+UyaIIGYqEHh7Ei0RSfRD+GvhfNZbyOlFxW6I6uQ5WTL5dBw32jM
+# 2W6gm9Nksq6VVmPaw3fHHv3zNZiCu0O/3egXqcaKHgXS8E7VYtedhgJCO1hot9+jSWkpm7D33i+bY6lT8/jm5kWu7b+Kma+xhUJ+
+# ElNcDVXFmOS61eBaIFhK0Fgc+hgT0YXK08hakljQHPZd6/3FLKe1dFHcy4lAckg2zTAyKa1MnSBo4K3qe9ahXArfhF7K2u2Hd8/W
+# ZZ//wcI9cIXW9b9ov9XLJWg/4Gu8r/5x9NmFPzVL7Kngff0MTSa7YQcsgWag9+fFkxwb1p3PVLBLK35LIDutBNFXFcMBvHagnYni
+# upB0Rf6W6Kh371LSQaLag3HUtV0/40LKLPnEz2tmi0/eMxVZqCUfiepjEDBNhH1W+ijb1tJsuxivVlTBPah9aesyKv9XhaeI0lMK
+# vNxQ/FP853a7efJcPJjjeVgVKyYU8UaGNkZFVCiL+rcyMwzTL37qNYzDY30x44tnb1bCc3W3XDaGEbJaiBEyR3WA1a9g0D/wwXq7
+# DEiY7+/TxJ/nVRH+BYNF4o10yIvmMoJt45ssyPo5d7ELgmLzubbTB+l3ZlbLnpNzEtrHYotVDFaC2HgJK7wurnMT3B/pkcBQV3j2
+# ORcrx/bADRQabn8nYxFpvRiyK6wkTmF+0aBI+8VylpRSsjx7l96dsZdb85n0XRgPPvHbUVXFV90F12SZZE3ufWNmuabEeo0Gem6T
+# 6f7KbaCv2Gbc24WBUJ67pD8HSP2m/0grmBvktkc2jfeU+WwrsFk2JRiBoLAz3uZkAj9zQhJ0DEretTQKrXhIXl4PGM01Zru8+AwT
+# QbXLQRV4WrdQ2FUotBbbccDkSoe3GuS9Eg4geAgr5uUmb+KuibGuSJ+z1Skarpn5/FpdPOM1Vo0weoJdHSyrOLRNoTepKHWSVFbW
+# 6W5Y54+2M93ePouARF4/g/eOQuvx+8HUjucJGRCPstRd4afFGhezDZWkTP6s+oo0aoaIJM2ks7OEkPEbxQSh+LrqOYPyOddC07Xe
+# mKIoVlSYsf8jVXfD2+AVa3EbrubRAkRU04DbeIRmbUfTuI+iJKwT7GfiZrqN6uu6IfcrW9OI4lgq9N+tVHVmqgnH2UkYuxbkS6Gd
+# bvcGAavF3Pi86DGI//sXQcKQt8cTnV+ZVwyFjrafwuh73OtDLj74ix+5erdU0PBC/fFkq4eSOQ1WxixwKn9s1I+oVHFB9AH+PGIU
+# v80tqZy0Gb4v01vHpb9BMXkmIkrP2QAGo83jVKI0gvN0vhyUtN6xmEF9d8QzkGePF91sWZV9P58qRX3r5zhQz8TzOCTF5lzBJAN7
+# c0ipmyI0W1ftmr3mBJSFwgV9T38V0Pk0w4zJ7rMK9lszNyHA2n6CQmOFWLOqmMG4/wNFtCU6h8YnxbYSgo3lCJVpTuvG4g9lsdFU
+# SGhzgSIOi7xE3I42/2+egaYrtYbrLaIc6ECxvToSc4Pic9J8g9KBGr+du09dcj6T+vH0BG46al+NglWYY4A3Y2H3mF4r1BQgvQuP
+# 2RpzOVg2GDq7WcI1IBT+rzGT5eZllNYEiDTR0y7QYv7ARhVoieDFcWQ+x/vK20qYh3XnU6vU2hrFyXVxby0XKaEXrSmROUBPr9Id
+# sIKB+VmGNYZ5xsxwBSo0AqsLcJyN+a88UU1BrFvI463vht8hXFyiuo9ukhfiI5t/aqZsvtOxfKozaDuypDKm4OUe76D78WV4jPTK
+# SH1Ncl9KcBdHTct8oj4I7Q/gTRALlchYvIZblXseTZuW7Epbfb9HVHfS8Lw6tt7coQKo4q3ri3HR1EaJYGZI2twsW3Vk9sBLA1jF
+# aYT6GvGq72Nhx2q5Vz13rQH8Todq2B420+EteObKWxv5qfMuRmFsmAcLMDJysmiKs0nGza7etg4FpbBaIRQp0/6/M6IHfbieC+UY
+# QPG2t32E5yaVHAi3DN0uLGdygbw3ZwTic8JAMWcXAyn3IMSsjOl+9ILmU3YVOM1PU+4EePhmqEvl3H55WarXGx/tl2xsR030mMiO
+# udR6DG31VvRrmtkKFI5njcfMMst9rA7HU9sgKYLa7EgwnqTB69CdVeTOBCe5slJNfrGQW6gOASH1ExlpRkaHk2I3IvhsyPEatDWz
+# AaXoBdPQILZHhv/bsGCnf/6J7piyqo39nhPuOQTglZSekJG5R+BdePjO/kFgyI5x9TfPn7Oco692C43bDWjXEqbBT9kWyDupFFGP
+# Bq7Y2nXd2nECYUsxrf9IOHKVnWLdz4We/EkB7ok9GCCfY71c4rpQ/SPjAn7enIxPjLxk0AMe53YB5wXxerz/a7KS+qcTD9yQnqrS
+# fckhNIbvSbqPhvc+ubwr1MkKksedsEsKYRkNzDGY+hzHudnK1tcFZeCk8/AwMIXLChFQ+Z8fV4hSDlT7mn+PbqS7XEUGvc8SLBIx
+# W6cy4ib12gDkI1wmzYk/msLQGv8/uJIdhmxlc4QDu87FjQyMz7jXIoKysHS4oG6BBxkTuqxLamM2X5mTGgEyRvk4fvDl0pN/7yTE
+# qzeM16f8Bp3pwqra7ln1fQ1NDXDkvBcMRegAC35eZk/cTPOQb6Ez0GQaYW4ml+FHAXhqufFFU9ucREDSFq275aZhJeXWX7+NUCiQ
+# N8xCGo+UuFIkRQPD8TKOGucb3IMLxksotc3r14vJfxg/BccfBTRIYQZiGmdtoD0vCE9eOeGj1dTq7xIhIBeSX+51+uS6Z+f8xGKi
+# oLfPrl6PjVhngs/4esW2UHCSUEUpnkZknbq4s+f8XWV/ZsjZZZkGQjDSDYVfDkaPKacyUSOvbW3g3PCh5vJtYTaSGI8iV8UXFt9h
+# YdSHLcLd+aZ5LB7C9vbbDGUy5C3e0P/wf/q6fJ/g8HBxx3SpWH/DmtZacOulfkRY4qYgx2AKk6IZgYuVZn3CfdEN7lqG7BNfgBhh
+# ffXJURy4c29NASOnP18jamMYbUC/LIzSNmoQs1YkR2Yoqp/NTJfoK1H+byN5ELhPDV+knjCS0TSPOL4aErFHb83CbiMH0BiQKV5i
+# 3r3dm0oppqUgH3kNOJB7u9rpKMclJYsg3oNJV3bmat+F6FW8DZiG9sF6dLZN4reldrNrY+NIKslLtsRfjZGRRHtglEa+80GRhnHS
+# z55c20z+8ZI4aT0a+3lMrXrCoQAoKVlmrVJdhI1EneQ4YhlJYpYOAK2J1V7JPH4LBMbPixr7cjqVFE0KGWoSEIqpS9E2FzRLiWS3
+# VR+aeYpTeTtqV/WmV/4CSCrBlVLkq+GdN6Ci6TjOxVxkIqYRw6REAQiIii26Oz/eq1VJQw1UuVHauQwN1TCEl/sPVuqoPZqIHer9
+# h0NpAoO04ipONDQKda8BPkcEo/M/cexUwwGulfexe6/RDWWd93oeqdE2qF0vB3Fno5HT0QfPCnX2ljfF+gFQs9rFtD6FjkHdgSEF
+# OfxK1munKyqTnSA+fDfajokBOUSeidu1AKVYhRJ2qACLZcjUlZNovXak7pJ9vHZ8U/rFSeCRozk/Jd3VCzk74r/+0JliPyMo782n
+# UUz7ixUIQ22Fej/1zSQ5ud85FUSqPRao8hfo1XCwPf8oILe/r08asL0RMopTdh5TgDQ11lMyt2OXQqzSPkZmaeN2raeo7BC7rczB
+# AlppX9IMNBJKYKSIWF2aL8t4vL0qRkHgkT/rtCr2hXP4qto4PvSVrH01ljU3UTBRlh24fT75PIc0Rc3cbIsAmnN8GZiEAc/7NkAv
+# ZCht+GhcBeBKn9zNKrutDJzVh6fonnNTVuIgXF8UczfXJlnGsmAPj3JWN039sb0rYNmNIHT86BuNDQilQBuw9hlx+3Bk5a9F9s4t
+# szrQ6irEHckxI8EiwHkFuRy72DCgcf7xcc60NAC0IqvCZlgropoM4UEdoaSTPiISoHIdAuj6Q8mXo7HG/8fIbFnXFeFjOs0tEf4x
+# wtedsFrJmp8PNXeNUeHKGuTsOUDNHgvd/sR/D0t1100xcXCO4C9YgWQiUX1XV1IYV0V+A6dA+U7uNIrATJDdd42+45B3du/x9woT
+# EQJP7miDcw//ZeLHOR8AQzNFgtAiHL+xbP3sV9AGMcvGOFRLuPqUApEJvzFegL7z701tsVAovScqFnHcGToIKggWvDceTFz/zJ6E
+# CETJuW4e9lGu5uDSUrLu7C//f/XKVQDkmjsig8/PfTncGq3F3ho3inCZj571BF+jaWjv6s2fVGVX5f3M9vr2dFaZjLdXWqA6a2Io
+# u6lf6EB2nhtUAz9YZwrNvoTNYxebiDK9Ie1EoBkQJGbG1IGqJdxjZFKNZ6omBeFY10CFXKqH2oYnUu6He4qfVntzzqBJZdao+37K
+# ROf5+unNUB2oqa//AyOs5r/aUtskEb3y3MHIMKs3Tl1ImVwW8a4FA1tZitK6czNvyVNLKSksPrPSeVlNKkvLo+GfZcngsyMhe7cF
+# MBPr0X+2F16uBKMUi3Wz2gP44sq2oBUUG9LORIm4qZpDbJbPhokUyniO7oZm0XFS8eEMN8nYSvcA2yklmIy33eASQRB8yTtu3GZ5
+# Uco6SoawRM4ujkbln0PxtNlu+PlrwlVruwQO1j+F2u5MsToj22NHK1uB1V/CtPOlUOFmXQkukXLLTNpcfdQTbj5cp10UquHmjnVT
+# 1Wn6IzhN2zLi1azGs8F9kpbGE4D5m44rFSc7WFXxFt9si39UB1vrtS/aVufUKyfb5FVMEG+ymwanjAljdKMkmJUJ0OvCDLY4cNGX
+# d6X6W/pR+XGMk30E+R/2YuAOU2JXItgt3wamq7ZJVYBfxrvMlgK5J3PIYHbb/3w6Uy19nT79PAIX7LD/3MV6LkXE6z+L2m4nAADg
+# xEKE1pEP4vG6T2WqbA1nRkavsMU/KaLpKQmrPoVuMjYxnG7rwQRBfFfuSace85h67o12r4MWJSeyh07JYR/GJHJzfSkr/PxnyaZC
+# 5asB7pX7A+y+dxVcVDfoPclzNvnloFYrV7POzKbMJ6eCtwNQpT+9N7ReSWxwszaM/et1Dj6W7dcgTtgIbo0i5jE6yJGuB8OLYxHg
+# vY88Al2jJZy+bAc+LOMl99mV7G9ELb1XMY9Z4VVNKNqGRQMzcbtTvY8Xi653tYai8Bm2NX8BSTkoUi9ObXlUUOPgaNX9s+pWfznQ
+# E+2Lfnklvo+8niCFP+r/aNuwGnEq
