@@ -183,12 +183,12 @@ jobs:
           key=cr.decode_key(os.environ['NABZ_CODE_KEY'])
           old=cr.decrypt(Path('collector_source.enc').read_bytes(),key)
           identity=cr.legacy_history_identity(old)
-          data=cr.decrypt(Path('collector_source_brs_live10.enc').read_bytes(),key)
-          if hashlib.sha256(data).hexdigest()!='60485e56998b1682c6b52e16564ce9d0b037d52f4ca68a643e9fa727d18b9486':raise SystemExit('Release checksum mismatch')
+          data=cr.decrypt(Path('collector_source_brs_live10_menu.enc').read_bytes(),key)
+          if hashlib.sha256(data).hexdigest()!='3b16c8f988e3de8677631d7b0092c4322f31a043bfd1e21e72e697a7dd77b903':raise SystemExit('Release checksum mismatch')
           dest=Path(os.environ['RUNNER_TEMP'])/'nabz-private'
           cr.unpack(data,dest)
           cr.install_history_identity(dest,identity)
-          print("LIVE SOURCE VERIFIED | BRS-14051006-LIVE10")
+          print("LIVE SOURCE VERIFIED | BRS-14051006-LIVE10-MENU")
           PY
       - name: Restore database and latest report
         id: restore
@@ -226,7 +226,7 @@ jobs:
           NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
           TSETMC_PROXY: ${{ secrets.TSETMC_PROXY }}
           TSETMC_PROXIES: ${{ secrets.TSETMC_PROXIES }}
-          NABZ_BRS_RELEASE: 'BRS-14051006-LIVE10'
+          NABZ_BRS_RELEASE: 'BRS-14051006-LIVE10-MENU'
           NABZ_V15_PUBLISH: ${{ vars.NABZ_BRS_PUBLISH }}
           BRS_VALIDATED_RULES: ${{ vars.BRS_VALIDATED_RULES || '1,2,3,4,5,6,7,8,9,10' }}
           NABZ_BRS_EOD: ${{ vars.NABZ_BRS_EOD || '1' }}
