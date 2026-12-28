@@ -3,15 +3,15 @@ name: TSETMC Automatic Collector
 on:
   schedule:
     # UTC; all seven days. No planned handoff during the Tehran market session.
-    # Tehran handoffs: 03:17, 07:37, 12:55, 17:47, 22:37.
+    # Tehran handoffs: 03:17, 07:37, 13:25, 17:47, 22:37.
     - cron: '7 4 * * *'
-    - cron: '25 9 * * *'
+    - cron: '55 9 * * *'
     - cron: '17 14 * * *'
     - cron: '7 19 * * *'
     - cron: '47 23 * * *'
     # One fallback trigger per handoff, ten minutes later; same serialized group.
     - cron: '17 4 * * *'
-    - cron: '35 9 * * *'
+    - cron: '5 10 * * *'
     - cron: '27 14 * * *'
     - cron: '17 19 * * *'
     - cron: '57 23 * * *'
@@ -36,7 +36,7 @@ jobs:
   collect:
     if: github.ref == 'refs/heads/main' && !inputs.migrate_v3
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 380
     env:
       NABZ_DATA_DIR: ${{ github.workspace }}/runtime
       BRS_CACHE_JSON: /tmp/nabz-brs-cache.json
@@ -183,12 +183,12 @@ jobs:
           key=cr.decode_key(os.environ['NABZ_CODE_KEY'])
           old=cr.decrypt(Path('collector_source.enc').read_bytes(),key)
           identity=cr.legacy_history_identity(old)
-          data=cr.decrypt(Path('collector_source_brs_live10_menu.enc').read_bytes(),key)
-          if hashlib.sha256(data).hexdigest()!='3b16c8f988e3de8677631d7b0092c4322f31a043bfd1e21e72e697a7dd77b903':raise SystemExit('Release checksum mismatch')
+          data=cr.decrypt(Path('collector_source_brs_live10_merged.enc').read_bytes(),key)
+          if hashlib.sha256(data).hexdigest()!='f62a5605a63b183a6cc86f4df8e4010dcef1163ee79da3a5b6f8118b2b5ef95d':raise SystemExit('Release checksum mismatch')
           dest=Path(os.environ['RUNNER_TEMP'])/'nabz-private'
           cr.unpack(data,dest)
           cr.install_history_identity(dest,identity)
-          print("LIVE SOURCE VERIFIED | BRS-14051006-LIVE10-MENU")
+          print("LIVE SOURCE VERIFIED | BRS-14051007-MERGED")
           PY
       - name: Restore database and latest report
         id: restore
@@ -226,7 +226,7 @@ jobs:
           NABZ_DB_KEY: ${{ secrets.NABZ_DB_KEY }}
           TSETMC_PROXY: ${{ secrets.TSETMC_PROXY }}
           TSETMC_PROXIES: ${{ secrets.TSETMC_PROXIES }}
-          NABZ_BRS_RELEASE: 'BRS-14051006-LIVE10-MENU'
+          NABZ_BRS_RELEASE: 'BRS-14051007-MERGED'
           NABZ_V15_PUBLISH: ${{ vars.NABZ_BRS_PUBLISH }}
           BRS_VALIDATED_RULES: ${{ vars.BRS_VALIDATED_RULES || '1,2,3,4,5,6,7,8,9,10' }}
           NABZ_BRS_EOD: ${{ vars.NABZ_BRS_EOD || '1' }}
